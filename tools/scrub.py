@@ -59,7 +59,7 @@ SAFE_UUID = r"00000000-0000-4000-8000-000000000000|11111111-2222-3333-4444-55555
 # 用后缀匹配而不是写死某个具体域名: 既能抓住"某个 DDNS 域名", 又不泄露
 # 用户到底用的是哪一个、叫什么名字。
 DDNS_SUFFIX = (
-    r"example.org|duckdns\.org|no-ip\.(?:org|com)|dynv6\.net|ddns\.net"
+    r"dpdns\.org|duckdns\.org|no-ip\.(?:org|com)|dynv6\.net|ddns\.net"
     r"|my\.to|hopto\.org|zapto\.org|serveftp\.com|3utilities\.com"
 )
 
