@@ -259,6 +259,10 @@ if not isinstance(ps, list):
         body = name[m.end():].lstrip() if m else name
         if not body or body.startswith(tag + "-"):
             return name
+        # 老节点名是小写 m 开头 (mAnyTLS01-TLS) —— 统一成 M-AnyTLS01-TLS,
+        # 而不是叠成 M-mAnyTLS01-TLS。
+        if tag in ("M", "M-") and re.match(r"^m[A-Z]", body):
+            return flag + "M-" + body[1:]
         return "%s%s-%s" % (flag, tag, body)
 
     out, changed = [], 0
@@ -303,6 +307,11 @@ for p in ps:
     flag = (m.group(0) + " ") if m else ""
     body = n[m.end():].lstrip() if m else n
     if body.startswith(tag + "-"):        # 幂等: 已经加过前缀
+        continue
+    # 老节点名 mAnyTLS01-TLS → M-AnyTLS01-TLS (仅当目标前缀是 M 时)
+    if tag in ("M", "M-") and re.match(r"^m[A-Z]", body):
+        p["name"] = flag + "M-" + body[1:]
+        changed += 1
         continue
     p["name"] = "%s%s-%s" % (flag, tag, body)
     changed += 1
@@ -933,7 +942,29 @@ node_add() {
     #   sub_mixed_yaml_1 分别是哪两台服务器 —— 这是在掩盖问题, 不是在解决问题
     #   同理, 对标实现的注释里也是这个结论。两台服务器同名是**常态**, 不是异常。
     # 现在让用户自己起名, 并把已有的组列出来当提示; 一路回车才退回自动名。
-    if [[ -f "$CLI_PROVIDERS/$name.yaml" && -n "${CLIENT_SUB_NAME:-}" ]]; then
+    # ★ 同一条订阅再次导入 → 原地更新，不问名字也不生成 _1。
+    #   以前只看"同名组是否存在"，于是交互式重导同一条订阅会问"新组叫什么"，
+    #   用户随手回车就多出一组同内容节点 (实测 14 个变 28 个)。
+    local same_pre=""
+    if [[ "$src" == http://* || "$src" == https://* ]]; then
+        same_pre=$(python3 - "$CLI_SUBS" "$src" <<'PYX' 2>/dev/null
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+url = sys.argv[2].strip()
+for s in (d.get("subscriptions") or []):
+    if (s.get("url") or "").strip() == url:
+        print(s.get("prefix") or "")
+        break
+PYX
+)
+    fi
+    if [[ -n "$same_pre" && -f "$CLI_PROVIDERS/$same_pre.yaml" ]]; then
+        name="$same_pre"
+        print_info "同一条订阅，原地更新组「$name」"
+    elif [[ -f "$CLI_PROVIDERS/$name.yaml" && -n "${CLIENT_SUB_NAME:-}" ]]; then
         # 总链接分发: 同名组直接**原地更新**, 不再问新名字。
         # 以前这里会落到下面的交互分支, 而 EOF 让 _nn 为空 → 自动改叫 name_1,
         # 于是每导入一次就多一组同内容的节点 (实测第二次就成了 28 个)。

@@ -923,3 +923,18 @@ share_gen_tag_auto() {
     return 0
 }
 
+
+# ---------------------------------------------------------------- 直跑
+# 非交互生成一条分享（供 catmiproxy 的「总链接」用）:
+#   bash src/share/share.sh auto [tag] [次数] [小时]
+# 只取 stdout 的最后一行 URL；其它进度照常打。
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-menu}" in
+        auto)
+            shift
+            share_gen_tag_auto "${1:-all}" "${2:-1}" "${3:-24}" ;;
+        *)
+            printf '用法: bash share.sh auto [tag] [max_uses] [ttl_hours]\n' >&2
+            exit 2 ;;
+    esac
+fi
