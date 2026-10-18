@@ -886,10 +886,15 @@ PYIMP
 }
 
 node_add() {
+    # $1 可选: 直接给来源 (CLI `client.sh sub <url>` 用)。
+    # 不给才进入交互提问 —— 这样"总链接分发"可以在客户端非交互调用。
+    local src="${1:-}"
     print_title "添加节点"
     ensure_dirs
-    printf '\n输入分享链接或订阅地址 (http://...), 或本地文件路径:\n请输入: '
-    local src; read -r src
+    if [[ -z "$src" ]]; then
+        printf '\n输入分享链接或订阅地址 (http://...), 或本地文件路径:\n请输入: '
+        read -r src
+    fi
     [[ -n "$src" ]] || { print_info "已取消"; return; }
 
     local tmp; tmp=$(mktemp -d)
@@ -928,7 +933,12 @@ node_add() {
     #   sub_mixed_yaml_1 分别是哪两台服务器 —— 这是在掩盖问题, 不是在解决问题
     #   同理, 对标实现的注释里也是这个结论。两台服务器同名是**常态**, 不是异常。
     # 现在让用户自己起名, 并把已有的组列出来当提示; 一路回车才退回自动名。
-    if [[ -f "$CLI_PROVIDERS/$name.yaml" ]]; then
+    if [[ -f "$CLI_PROVIDERS/$name.yaml" && -n "${CLIENT_SUB_NAME:-}" ]]; then
+        # 总链接分发: 同名组直接**原地更新**, 不再问新名字。
+        # 以前这里会落到下面的交互分支, 而 EOF 让 _nn 为空 → 自动改叫 name_1,
+        # 于是每导入一次就多一组同内容的节点 (实测第二次就成了 28 个)。
+        print_info "已有组 $name, 原地更新"
+    elif [[ -f "$CLI_PROVIDERS/$name.yaml" ]]; then
         print_warn "已经有同名的组: $name"
         printf '  现有组:\n' >&2
         local _pf
@@ -988,11 +998,17 @@ node_add() {
         # 重拉), 没有 interval 自动刷新。所以自动刷新是 Mihomo 侧多出来的
         # 能力, 得真正能用。
         local kind="http-oneshot"
-        printf '\n是否让内核自动定时更新这个订阅?\n'
-        printf "    1) 自动更新 (每 10 分钟)\n"
-        printf "    2) 手动更新 (只在选「更新配置」时拉取, 推荐)\n"
-        printf "请选择 [2]: "
-        local a; read -r a
+        local a=""
+        if [[ -n "${CLIENT_SUB_NAME:-}" ]]; then
+            # 总链接分发: 不打印提示, 直接按手动更新 (默认项)
+            a="2"
+        else
+            printf '\n是否让内核自动定时更新这个订阅?\n'
+            printf "    1) 自动更新 (每 10 分钟)\n"
+            printf "    2) 手动更新 (只在选「更新配置」时拉取, 推荐)\n"
+            printf "请选择 [2]: "
+            read -r a
+        fi
         # 默认手动。自动更新每 10 分钟就发一次请求, 对一次性令牌是**直接把它
         # 拉废** —— 额度用掉之后订阅里就再也拿不到新节点了, 而界面只显示一个
         # 空的 provider, 没有任何地方提示是额度耗尽。
@@ -1001,10 +1017,16 @@ node_add() {
         # 组名: 自动取的名字多半是 IP 或哈希, 订阅一多就分不清谁是谁
         # (面板里显示成哈希前缀或一串地址就是这么来的)。先问一句, 回车才用
         # 自动名 —— 多一次输入换一个长期能认出来的名字, 划算。
-        printf '\n这条订阅在面板里叫什么?\n'
-        printf '    (回车 = 按地址自动命名)\n'
-        printf '请输入: '
-        local want; read -r want
+        local want=""
+        if [[ -n "${CLIENT_SUB_NAME:-}" ]]; then
+            # 总链接分发时由调度器指定组名, 不打断用户
+            want="$CLIENT_SUB_NAME"
+        else
+            printf '\n这条订阅在面板里叫什么?\n'
+            printf '    (回车 = 按地址自动命名)\n'
+            printf '请输入: '
+            read -r want
+        fi
         want=$(clean_input "${want:-}")
         # 组名会直接进 YAML 的 name 字段, 冒号等字符会让 mihomo -t 失败;
         # 引号和换行同样会让配置写坏。
@@ -2108,6 +2130,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             exit 0 ;;
         uninstall)
             cli_uninstall ;;
+        sub)
+            shift
+            node_add "$@" ;;
         *)
             client_menu ;;
     esac
