@@ -476,12 +476,20 @@ menu() {
 # 超时给得很短 (默认 8 秒): 连不上就跳过更新, 照常进面板。
 # 让人多等十几秒去换一个"可能根本没更新", 不划算。
 _probe_version() {   # 远端版本号取不到返回非 0
-    local t out; t=$(mktemp) || return 1
-    out=$(curl -fsSL --max-time "${_VERSION_PROBE_TIMEOUT:-8}" -H 'Cache-Control: no-cache' \
-            $(_cargs) "${REPO_RAW}/src/VERSION" -o "$t" 2>/dev/null) || true
-    if [[ -s "$t" ]]; then
-        tr -d '[:space:]' < "$t"; rm -f "$t"; return 0
-    fi
+    local t out base; t=$(mktemp) || return 1
+    # 原来的探针只打 github.com/raw —— 会 302 到 raw.githubusercontent.com,
+    # 而后者在部分网络上直接挂起, 于是每次进面板都白等满 8 秒超时。
+    # 现在按实测速度依次试: 实时镜像 -> jsdelivr -> 直连; 每条只给 5 秒。
+    for base in \
+        "https://gh-proxy.com/https://raw.githubusercontent.com/mi1314cat/mihomo--core/main" \
+        "https://fastly.jsdelivr.net/gh/mi1314cat/mihomo--core@main" \
+        "${REPO_RAW}"; do
+        out=$(curl -fsSL --max-time "${_VERSION_PROBE_TIMEOUT:-5}" -H 'Cache-Control: no-cache' \
+                $(_cargs) "${base}/src/VERSION" -o "$t" 2>/dev/null) || true
+        if [[ -s "$t" ]]; then
+            tr -d '[:space:]' < "$t"; rm -f "$t"; return 0
+        fi
+    done
     rm -f "$t"; return 1
 }
 
@@ -557,15 +565,27 @@ auto_update() {
     local root="$1" rc=0 t0=$SECONDS tmp
     [[ -d "$root/src" ]] || return 2
 
+    # ---- 第 0 步: 5 分钟内探过就跳过 ----
+    # 每次进面板都为一个 12 字节文件去等网络没有意义; 断网时更糟 ——
+    # 探针失败也会记时间戳, 否则每次进面板都要等满超时。
+    local cache="$root/.version-check" now last
+    now=$(date +%s)
+    last=$(head -1 "$cache" 2>/dev/null | tr -dc '0-9')
+    if [[ -n "$last" ]] && (( now - last < 300 )); then
+        return 10
+    fi
+
     # ---- 第一步: 12 字节探针, 绝大多数情况到这就结束了 ----
     local cur rem
     cur=$(head -1 "$root/src/VERSION" 2>/dev/null | tr -d '[:space:]')
     if rem=$(_probe_version) && [[ -n "$rem" ]]; then
+        printf '%s\n' "$now" > "$cache" 2>/dev/null || true
         if [[ "$cur" == "$rem" ]]; then
             return 10          # 已是最新, 一个文件都不用下
         fi
         say "面板有新版本 (${cur:-未知} → $rem), 正在更新…"
     else
+        printf '%s\n' "$now" > "$cache" 2>/dev/null || true
         warn "暂时连不上 GitHub, 跳过更新 (不影响使用)"
         return 2
     fi
