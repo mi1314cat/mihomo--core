@@ -132,19 +132,41 @@ def load_listeners(conf_dir: str):
         for it in (d.get("listeners") or []):
             if not isinstance(it, dict):
                 continue
-            port = it.get("port")
-            if not isinstance(port, int):
-                continue
             info = {"name": str(it.get("name") or ""),
                     "type": str(it.get("type") or "").lower(),
                     "listen": str(it.get("listen") or "").strip(),
                     "creds": _frag_creds(it),
                     "frag": os.path.basename(p)}
-            if info["listen"].lower() in LOOPBACK:
-                loop[port] = info
-            else:
-                live[port] = info
+            # listener 的 port 是**字符串**, 内核按 common/utils/ranges.go
+            # 解析, 支持 "31000,31001" / "31000-31001"。all.sh 的
+            # XHTTP 上下行分离档位就写成 "A,B" (一个 listener 两个 socket)。
+            # 旧实现只认 int, 于是这种节点的**上行端口**会被当成"没有活
+            # listener", 分享链接一律被判 stale —— 所以这里把每个端口都登记。
+            for port in _ports_of(it.get("port")):
+                if info["listen"].lower() in LOOPBACK:
+                    loop[port] = info
+                else:
+                    live[port] = info
     return live, loop
+
+
+def _ports_of(v) -> list[int]:
+    """listener.port -> [int,...]。int 原样; "A,B"/"A-B" 展开 (最多 64 个)。"""
+    if isinstance(v, int):
+        return [v]
+    if not isinstance(v, str):
+        return []
+    out: list[int] = []
+    for part in re.split(r"[,/]", v.strip()):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if not m:
+            continue
+        a = int(m.group(1))
+        b = int(m.group(2) or a)
+        out.extend(range(a, b + 1))
+        if len(out) > 64:
+            break
+    return out
 
 
 def load_bindings(path: str):
