@@ -89,8 +89,20 @@ M_PRESETS=(
   "ss|ss-video|② 视频党 (均衡)|无|video||无|默认档; 看视频 + 日常网页都够用|视频|"
   "ss|ss-dl|③ 下载党 (高吞吐)|无|download||无|大文件/长连接; 单连接多流并行|下载|"
 
-  # ---------- Snell ----------
-  "snell|snell-video|① 均衡默认|无|video||无|Snell v4 (mihomo 独有协议)|默认|"
+  # ---------- Snell (v1.19.32 listener 实测: v3/v4/v5 + http/tls obfs 全通) ----------
+  "snell|snell-v4|① v4 + UDP (推荐)|无|无||无|Snell v4; UDP 可用, 兼容性最好|默认|"
+  "snell|snell-v5|② v5 + UDP|无|无||无|Snell v5; 新版客户端优先|v5|"
+  "snell|snell-obfs|③ HTTP obfs 伪装|无|无||无|obfs=http; 流量看起来像普通 HTTP|obfs|"
+
+  # ---------- Mieru (transport 是协议参数, 不是传输层) ----------
+  "mieru|mieru-tcp|① TCP (推荐)|TCP|low||无|mieru over TCP; 多路复用 LOW|TCP|"
+  "mieru|mieru-udp|② UDP 传输|UDP|low||无|mieru over UDP; 抗丢包场景|UDP|"
+  "mieru|mieru-nomux|③ TCP 关闭多路复用|TCP|off||无|每条连接独立; 排查/低并发场景|no-mux|"
+
+  # ---------- Sudoku ----------
+  "sudoku|sudoku-uuid|① UUID 共享密钥 (推荐)|无|off||无|server/client 用同一个 UUID 当 key|UUID|"
+  "sudoku|sudoku-ed25519|② ED25519 密钥对|无|off||无|服务端公钥 / 客户端私钥, 两边不同|ED25519|"
+  "sudoku|sudoku-mask|③ HTTPMask + 纯下行|无|on||无|HTTPMask + multiplex; 抗主动探测更强|HTTPMask|"
 
   # ---------- Hysteria2 ----------
   "hysteria2|h2-default|① 推荐默认|无|无||真证书|参数已是最优默认 (BBR + Salamander)|默认|"

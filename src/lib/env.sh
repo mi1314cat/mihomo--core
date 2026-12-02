@@ -481,7 +481,7 @@ m_naming_py() {
 #
 # 链接里的 host:port 必须与 conf/config.d 里**真的在跑**的 listener 自洽。
 # 为什么: out/<proto>_share-NN.txt 是派生文件 —— 节点删掉重建 (端口换了) 时
-# 它不会跟着变, 于是"链接还在、端口早没了"。RN 真机实测 12 条里 10 条是这种
+# 它不会跟着变, 于是"链接还在、端口早没了"。生产机实测 12 条里 10 条是这种
 # 死链, 而且**没有任何机制发现**。判据只写一份: 发布前拒发、清理时回收,
 # 两处用的是同一个校验器。
 #
@@ -598,7 +598,7 @@ m_node_tag() {
     fi
     # ★ 旗帜在这里加, 是**唯一出口** —— 节点名有四个渲染出口 (listener /
     #   client yaml / 分享链接 / 列表显示), 全都经过这个函数, 所以一处就够。
-    #   实测 (RN 真机) 之前是 `mAnyTLS01-TLS`: 多台服务器都叫这个名, 客户端里
+    #   实测 (生产机) 之前是 `mAnyTLS01-TLS`: 多台服务器都叫这个名, 客户端里
     #   根本分不出哪条是哪个地区的。
     #   加在最前面, 且**幂等** —— m_node_tag 会被重复调用 (兜底分支、重建路径),
     #   叠成两个旗帜比不加还糟。
@@ -643,6 +643,41 @@ m_safe_read_port() {
         printf '%s' "$port"
         return 0
     done
+}
+
+# m_ask_listen_addr —— Snell / Mieru / Sudoku 共用的监听地址选择。
+#
+# 为什么默认 "::" 而不是 0.0.0.0:
+#   这三个协议不做 TLS/域名，客户端直接连 IP。项目支持把对外地址切成 IPv6
+#   (m_addr_family)，而只绑 0.0.0.0 的 listener 在 IPv6 客户端下必然连不上。
+#   Linux 默认 dual-stack，"::" 同时接受 IPv4 与 IPv6；内核不支持 IPv6 时
+#   (没有 /proc/net/if_inet6) 自动退回 0.0.0.0。
+#
+# 输出走 stdout，提示走 stderr —— 调用方写 addr=$(m_ask_listen_addr) 才不会
+# 把提示文字吃进变量。
+m_ask_listen_addr() {
+    local default="$1"
+    if [[ -z "$default" ]]; then
+        if [[ -r /proc/net/if_inet6 ]]; then default="::"; else default="0.0.0.0"; fi
+    fi
+    # 非交互场景 (all.sh / 自动化) 直接用默认值，不能在这里阻塞。
+    if [[ ! -t 0 ]]; then printf '%s' "$default"; return 0; fi
+    echo "  监听地址:" >&2
+    echo "    1) 0.0.0.0  (仅 IPv4)" >&2
+    echo "    2) ::       (IPv4 + IPv6 双栈, 推荐)" >&2
+    printf "  选择 (默认 %s): " "$default" >&2
+    local c=""
+    read -r c || { printf '%s' "$default"; return 0; }
+    c=$(printf '%s' "$c" | tr -d '\000-\037' | tr -d '[:space:]')
+    case "$c" in
+        1) printf '0.0.0.0' ;;
+        2) printf '::' ;;
+        "") printf '%s' "$default" ;;
+        # 允许直接输入一个 IP —— 多网卡机器只绑指定地址时用得上。
+        0.0.0.0|::|*:*) printf '%s' "$c" ;;
+        *) printf '%s' "$default" ;;
+    esac
+    return 0
 }
 
 # =============================================================
@@ -1436,9 +1471,12 @@ m_verify_bound() {
         dump=$(ss -tuln 2>/dev/null)
         shopt -s nullglob
         for f in "$SRV_CONFIGD"/*.yaml; do
-            p=$(grep -m1 -oE "port:[[:space:]]*[0-9]+" "$f" 2>/dev/null | grep -oE "[0-9]+")
-            [[ -n "$p" ]] || continue
-            grep -qE "[:.]${p}[[:space:]]" <<< "$dump" || bad=$((bad + 1))
+            # 逐端口核对：mieru 的 port 可以是 "start-end" 区间，
+            # 原来只取第一个数，区间后半段绑没绑上永远查不出来。
+            while read -r p; do
+                [[ "$p" =~ ^[0-9]+$ ]] || continue
+                grep -qE "[:.]${p}[[:space:]]" <<< "$dump" || bad=$((bad + 1))
+            done < <(fw_ports_in_file "$f")
         done
         shopt -u nullglob
         # 全绑上了, 或者已经等够了还没绑上 —— 后者是真问题
@@ -1450,15 +1488,16 @@ m_verify_bound() {
     local -a badlist=()
     shopt -s nullglob
     for f in "$SRV_CONFIGD"/*.yaml; do
-        p=$(grep -m1 -oE "port:[[:space:]]*[0-9]+" "$f" 2>/dev/null | grep -oE "[0-9]+")
-        [[ -n "$p" ]] || continue
-        tot=$((tot + 1))
-        grep -qE "[:.]${p}[[:space:]]" <<< "$dump" || badlist+=("$(basename "$f" .yaml):$p")
+        while read -r p; do
+            [[ "$p" =~ ^[0-9]+$ ]] || continue
+            tot=$((tot + 1))
+            grep -qE "[:.]${p}[[:space:]]" <<< "$dump" || badlist+=("$(basename "$f" .yaml):$p")
+        done < <(fw_ports_in_file "$f")
     done
     shopt -u nullglob
     (( bad == 0 )) && return 0
 
-    print_error "${bad} 个节点的端口没有绑上 (共 $tot 个): ${badlist[*]}"
+    print_error "${bad} 个端口没有绑上 (共 $tot 个): ${badlist[*]}"
     # 把内核真实报错翻出来, 这是唯一能说清原因的地方。
     #
     # ⚠ **不能在这里再起一个 mihomo** —— 服务正占着那些端口, 第二个实例必然
@@ -1617,6 +1656,11 @@ _M_PROBE_SNIPPET_tuic='    {name: p, type: tuic, server: 127.0.0.1, port: 1, uui
 _M_PROBE_SNIPPET_anytls='    {name: p, type: anytls, server: 127.0.0.1, port: 1, password: p}'
 _M_PROBE_SNIPPET_ss='    {name: p, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: p}'
 _M_PROBE_SNIPPET_snell='    {name: p, type: snell, server: 127.0.0.1, port: 1, psk: p, version: "3"}'
+# mieru 的 transport 是必填 —— 少了它内核报的是 "has unset fields: transport",
+# 不是 "unsupport proxy type", 探测逻辑认不出来, 会误判成支持。
+_M_PROBE_SNIPPET_mieru='    {name: p, type: mieru, server: 127.0.0.1, port: 1, transport: TCP, username: u, password: p}'
+# sudoku 的 key 必填；没有它报的是 "key is required" 同样认不出类型不支持。
+_M_PROBE_SNIPPET_sudoku='    {name: p, type: sudoku, server: 127.0.0.1, port: 1, key: probe-key}'
 
 # 探测用哪份内核: 显式指定的 MIHOMO_BIN 最权威 (all.sh 里它一定有值),
 # 其次 SRV_ROOT, 都没有才用默认安装目录。
@@ -1649,12 +1693,12 @@ m_kernel_unsupported_types() {
         [[ "$cv" == "ver=$ver" ]] && { tail -n +2 "$cf" 2>/dev/null; return 0; }
     fi
 
-    local -a want=(vless trojan vmess hysteria2 tuic anytls ss snell)
+    local -a want=(vless trojan vmess hysteria2 tuic anytls ss snell mieru sudoku)
     local t body out bad i
     local tmp; tmp=$(mktemp -d 2>/dev/null) || return 0
     trap 'rm -rf "$tmp"' RETURN
 
-    for (( i = 0; i < 6; i++ )); do
+    for (( i = 0; i < 10; i++ )); do
         body=""
         for t in "${want[@]}"; do
             local snip_var="_M_PROBE_SNIPPET_$t"
@@ -1670,7 +1714,7 @@ m_kernel_unsupported_types() {
     done
 
     local -a missing=()
-    for t in vless trojan vmess hysteria2 tuic anytls ss snell; do
+    for t in vless trojan vmess hysteria2 tuic anytls ss snell mieru sudoku; do
         printf '%s\n' "${want[@]}" | grep -qxF "$t" || missing+=("$t")
     done
     { printf 'ver=%s\n' "$ver"; (( ${#missing[@]} )) && printf '%s\n' "${missing[@]}"; } > "$cf" 2>/dev/null
@@ -1861,7 +1905,7 @@ m_artifacts_apply_addr() { # <新IP> <旧IP> [1=不交互]
 #
 # ★ 分享链接还有**第二种**陈旧 (2026-10-10 补): 片段还在、端口早换了 ——
 #   名字反查完全查不出来 (片段在, 只是链接里的 host:port 指向没人听的端口)。
-#   RN 真机 12 条链接里 10 条是这种, 只按"片段是否存在"清理的话一条都清不掉。
+#   生产机 12 条链接里 10 条是这种, 只按"片段是否存在"清理的话一条都清不掉。
 #   判据收口在 link_check.py (listen 与发布目标自洽), 这里只是调用它。
 m_artifacts_clean_orphan() { # [1=只报告不删]
     local dry="${1:-}" n=0 del=0 f b m i ls_stale ls_del=0

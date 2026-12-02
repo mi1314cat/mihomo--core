@@ -110,7 +110,9 @@ def collect_dir(pattern_dir: str, proto: str,
                 continue
             if not item.get("name") or not item.get("type"):
                 continue
-            if "server" not in item or "port" not in item:
+            if isinstance(item.get("type"), str):
+                item["type"] = item["type"].lower()
+            if "server" not in item or ("port" not in item and "port-range" not in item):
                 continue
             # ★ 内核一定用不了的产物在这里拒收 (原因逐条打出来, 不静默丢)。
             #   必须在**去重之前**: 否则坏产物会先把同名好产物覆盖掉。
@@ -127,7 +129,7 @@ def collect_dir(pattern_dir: str, proto: str,
 
 # 「看着是产物、其实内核一定用不了」的条目 —— 必须**在收集这一层**挡掉。
 #
-# 真机来由 (2026-10-11, RN): 单协议面板的「重建客户端文件」对 all.sh 批量生成的
+# 真机来由 (2026-10-11, 生产机): 单协议面板的「重建客户端文件」对 all.sh 批量生成的
 # 节点会**按字段位置**取值 (`grep -E "uuid:" … | awk '{print $2}'`), 遇上列表形态
 # (`    - uuid: xxx`) 就错位 —— 产出 server/sni = **证书文件名** 的产物, 或
 # reality-opts.public-key 为空的产物。要命的是这些产物**文件名排序在前**, 于是在
@@ -150,6 +152,14 @@ def bad_product_reason(item: dict) -> str:
         ro = item.get("reality-opts")
         if not isinstance(ro, dict) or not str(ro.get("public-key") or "").strip():
             return "reality 节点缺 public-key —— 只按裸 TLS 拨号, 必然连不通"
+    t = str(item.get("type") or "").lower()
+    if t == "sudoku" and not str(item.get("key") or "").strip():
+        return "sudoku 节点缺 key —— 内核会整条拒收"
+    if t == "snell" and not str(item.get("psk") or "").strip():
+        return "snell 节点缺 psk —— 内核认证必然失败"
+    if t == "mieru" and not (str(item.get("username") or "").strip()
+                              and str(item.get("password") or "").strip()):
+        return "mieru 节点缺 username/password —— 内核认证必然失败"
     return ""
 
 
@@ -181,7 +191,9 @@ def collect(out_dir: str) -> dict[str, list[dict]]:
             # 缺少必要字段的半成品直接丢, 不让坏节点进订阅
             if not item.get("name") or not item.get("type"):
                 continue
-            if "server" not in item or "port" not in item:
+            if isinstance(item.get("type"), str):
+                item["type"] = item["type"].lower()
+            if "server" not in item or ("port" not in item and "port-range" not in item):
                 continue
             # ★ 内核一定用不了的产物在这里拒收 (原因逐条打出来, 不静默丢)。
             #   必须在**去重之前**: 否则坏产物会先把同名好产物覆盖掉。

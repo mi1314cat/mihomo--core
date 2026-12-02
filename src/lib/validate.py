@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import glob
 import os
+import re
 import sys
 
 try:
@@ -176,6 +177,18 @@ LISTENER = {
         "jls-config", "kcp-tun", "simple-obfs"},
     "snell": BASE_LISTENER | {
         "psk", "version", "udp", "obfs-opts", "shadow-tls", "res-tls", "jls-config"},
+    # mieru listener —— listener/inbound/mieru.go:27-33
+    #   transport 是必填 (缺了 mihomo -t 报 "has unset fields: transport")
+    #   users 是 map (用户名 -> 密码), 不是 list
+    "mieru": BASE_LISTENER | {
+        "transport", "users", "traffic-pattern", "user-hint-is-mandatory"},
+    # sudoku listener —— listener/inbound/sudoku.go:15-39
+    #   注意是 `aead-method` (不是 aead); HTTPMask 有对象与平铺两套兼容写法。
+    "sudoku": BASE_LISTENER | {
+        "key", "aead-method", "padding-min", "padding-max", "table-type",
+        "handshake-timeout", "enable-pure-downlink", "custom-table",
+        "custom-tables", "disable-http-mask", "http-mask-mode", "path-root",
+        "fallback", "httpmask", "mux-option"},
     "socks": BASE_LISTENER | {"users", "udp", "certificate", "private-key",
                                "client-auth-type", "client-auth-cert", "ech-key",
                                "reality-config"},
@@ -263,7 +276,18 @@ PROXY = {
     "http": BASE_PROXY | TLS_PROXY | {"username", "password", "sni", "headers"},
     "wireguard": BASE_PROXY,
     "ssh": BASE_PROXY,
-    "mieru": BASE_PROXY | {"users", "transport", "traffic-pattern"},
+    # mieru proxy —— adapter/outbound/mieru.go:35-47
+    #   ★ 客户端字段是 username/password/port-range，**没有** users；
+    #     原表把 listener 的 users 误挂到 proxy 上，会把真字段当未知键剔掉。
+    "mieru": BASE_PROXY | {
+        "port-range", "transport", "username", "password", "multiplexing",
+        "handshake-mode", "traffic-pattern"},
+    # sudoku proxy —— adapter/outbound/sudoku.go:38-57
+    "sudoku": BASE_PROXY | {
+        "key", "aead-method", "padding-min", "padding-max", "table-type",
+        "enable-pure-downlink", "http-mask", "http-mask-mode", "http-mask-tls",
+        "http-mask-host", "path-root", "multiplex", "http-mask-multiplex",
+        "httpmask", "custom-table", "custom-tables"},
     "direct": BASE_PROXY, "reject": BASE_PROXY, "pass": BASE_PROXY,
     "dns": BASE_PROXY, "compatible": BASE_PROXY,
 }
@@ -295,6 +319,23 @@ DEAD_FIELDS = {
 }
 
 PROXY_TYPES = set(PROXY)
+
+# -------------------------------------------------------------
+# Snell / Mieru / Sudoku 枚举 (逐项对照 v1.19.32 源码)
+# -------------------------------------------------------------
+SNELL_VERSIONS = {1, 2, 3, 4, 5}
+MIERU_TRANSPORTS = {"TCP", "UDP"}
+MIERU_MULTIPLEXING = {"MULTIPLEXING_OFF", "MULTIPLEXING_LOW",
+                      "MULTIPLEXING_MIDDLE", "MULTIPLEXING_HIGH",
+                      "MULTIPLEXING_DEFAULT"}
+MIERU_HANDSHAKE = {"HANDSHAKE_STANDARD", "HANDSHAKE_NO_WAIT"}
+SUDOKU_AEAD = {"chacha20-poly1305", "aes-128-gcm", "none"}
+SUDOKU_TABLE_TYPES = {"prefer_ascii", "prefer_entropy", "ascii", "entropy",
+                      "up_ascii_down_entropy", "up_entropy_down_ascii"}
+SUDOKU_HTTP_MASK_MODES = {"", "legacy", "stream", "poll", "auto", "ws"}
+SUDOKU_MUX_MODES = {"", "off", "auto", "on"}
+SUDOKU_HTTPMASK_LISTENER = {"disable", "mode", "path-root"}
+SUDOKU_HTTPMASK_PROXY = {"disable", "mode", "tls", "host", "path-root", "multiplex"}
 
 TRANSPORT_OPTS = {
     "ws-opts": {"path", "headers", "max-early-data", "early-data-header-name",
@@ -505,7 +546,7 @@ def strip_unknown(proxy: dict) -> tuple:
     """
     if not isinstance(proxy, dict):
         return proxy, []
-    t = proxy.get("type")
+    t = str(proxy.get("type") or "").lower() or None
     allowed = PROXY.get(t) if t else None
     if allowed is None:
         return dict(proxy), []      # 类型都不认识, 交给上游的类型过滤去处理
@@ -548,6 +589,164 @@ def check_outbounds(cfg, r: Report):
             seen.add(n)
 
 
+def _check_snell_common(d: dict, w: str, r: Report, listener: bool) -> None:
+    """Snell 字段检查 —— listener/inbound/snell.go 与 adapter/outbound/snell.go。"""
+    if not str(d.get("psk") or "").strip():
+        r.err(w, "snell 缺少 psk（内核启动会硬失败）")
+    ver = d.get("version")
+    if ver is not None:
+        try:
+            v = int(ver)
+        except (TypeError, ValueError):
+            r.err(w, f"snell.version=`{ver}` 不是整数")
+            v = 0
+        if v and v not in SNELL_VERSIONS:
+            r.err(w, f"snell.version={v} 无效；可用 1-5（推荐 4）")
+        if d.get("udp") and v and v < 3:
+            r.warn(w, f"snell v{v} 不支持 UDP —— udp: true 会被忽略，建议 v3/v4/v5")
+    obfs = d.get("obfs-opts")
+    if obfs is not None:
+        if not isinstance(obfs, dict):
+            r.err(w, "snell.obfs-opts 必须是 map（{{mode, host}}）")
+        else:
+            mode = str(obfs.get("mode") or "").strip().lower()
+            allowed_modes = ("", "http", "tls")
+            if not listener:
+                # proxy 侧还支持这三种封装 (listener 不支持) —— 不拦导入。
+                allowed_modes += ("shadow-tls", "restls", "jls")
+            if mode not in allowed_modes:
+                r.err(w, f"snell obfs mode=`{mode}` 无效；可用 http / tls / 不写"
+                         + ("" if listener else " / shadow-tls / restls / jls"))
+            if mode and not str(obfs.get("host") or "").strip():
+                r.warn(w, "snell obfs 开了但 host 为空 —— 客户端 Host 对不上会连不上")
+    if listener and "reuse" in d:
+        r.warn(w, "reuse 只在 snell 客户端 (proxy) 生效，listener 上写了也不会读")
+
+
+def _check_mieru_common(d: dict, w: str, r: Report, listener: bool) -> None:
+    """Mieru 字段检查 —— listener/inbound/mieru.go 与 adapter/outbound/mieru.go。"""
+    tr = str(d.get("transport") or "")
+    if tr not in MIERU_TRANSPORTS:
+        r.err(w, f"mieru.transport=`{tr}` 无效；必须是 TCP 或 UDP（listener 缺了会硬失败）")
+    if listener:
+        us = d.get("users")
+        if not isinstance(us, dict) or not us:
+            r.err(w, "mieru listener 的 users 必须是非空 map（用户名: 密码）")
+        else:
+            for k, v in us.items():
+                if not str(k).strip() or not isinstance(v, str) or not v:
+                    r.err(w, f"mieru.users[{k!r}] 必须是非空字符串密码")
+    else:
+        if not str(d.get("username") or "").strip():
+            r.err(w, "mieru 客户端缺少 username")
+        if not str(d.get("password") or "").strip():
+            r.err(w, "mieru 客户端缺少 password")
+        has_port = d.get("port") not in (None, "")
+        has_range = str(d.get("port-range") or "").strip() != ""
+        if has_port and has_range:
+            r.err(w, "mieru 的 port 与 port-range 不能同时写（内核会拒绝）")
+        if not has_port and not has_range:
+            r.err(w, "mieru 客户端需要 port 或 port-range")
+        if has_range and not re.fullmatch(r"\d{1,5}-\d{1,5}", str(d["port-range"]).strip()):
+            r.err(w, f"mieru.port-range=`{d['port-range']}` 格式无效（如 20000-20010）")
+        mp = d.get("multiplexing")
+        if mp and str(mp) not in MIERU_MULTIPLEXING:
+            r.err(w, f"mieru.multiplexing=`{mp}` 无效；可用 "
+                     f"{', '.join(sorted(MIERU_MULTIPLEXING))}")
+        hs = d.get("handshake-mode")
+        if hs and str(hs) not in MIERU_HANDSHAKE:
+            r.err(w, f"mieru.handshake-mode=`{hs}` 无效；可用 "
+                     f"{', '.join(sorted(MIERU_HANDSHAKE))}")
+        tp = d.get("traffic-pattern")
+        if tp:
+            import base64
+            try:
+                base64.b64decode(str(tp), validate=True)
+            except Exception:                                # noqa: BLE001
+                r.warn(w, "mieru.traffic-pattern 不是合法 base64 —— 内核解析失败会让"
+                          "整份 provider 归零，建议留空或粘贴 mieru 导出的原始值")
+
+
+def _sudoku_custom_table_ok(s: str) -> bool:
+    s = str(s or "").strip().lower()
+    return (len(s) == 8 and s.count("x") == 2 and s.count("p") == 2
+            and s.count("v") == 4 and set(s) <= {"x", "p", "v"})
+
+
+def _check_sudoku_common(d: dict, w: str, r: Report, listener: bool) -> None:
+    """Sudoku 字段检查 —— listener/inbound/sudoku.go 与 adapter/outbound/sudoku.go。"""
+    if not str(d.get("key") or "").strip():
+        r.err(w, "sudoku 缺少 key（内核启动会硬失败）")
+    aead = d.get("aead-method")
+    if aead is not None and str(aead) not in SUDOKU_AEAD:
+        r.err(w, f"sudoku.aead-method=`{aead}` 无效；可用 "
+                 f"{', '.join(sorted(SUDOKU_AEAD))}（注意不是 aead）")
+    def _pad_int(v):
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())          # 内核弱类型接受 "10"
+        return None
+    pmin, pmax = _pad_int(d.get("padding-min")), _pad_int(d.get("padding-max"))
+    for nm, raw, pv in (("padding-min", d.get("padding-min"), pmin),
+                        ("padding-max", d.get("padding-max"), pmax)):
+        if raw is None:
+            continue
+        if pv is None or not 0 <= pv <= 100:
+            r.err(w, f"sudoku.{nm}={raw!r} 必须是 0-100 的整数")
+    if pmin is not None and pmax is not None and pmax < pmin:
+        r.err(w, f"sudoku padding-max({pmax}) 必须 >= padding-min({pmin})")
+    for nm in ("enable-pure-downlink",):
+        v = d.get(nm)
+        if v is not None and not isinstance(v, bool):
+            r.err(w, f"sudoku.{nm}={v!r} 必须是布尔值 true/false（内核会硬失败）")
+    for nm in ("http-mask", "http-mask-tls"):
+        v = d.get(nm)
+        if v is not None and not isinstance(v, bool):
+            r.err(w, f"sudoku.{nm}={v!r} 必须是布尔值 true/false")
+    tt = d.get("table-type")
+    if tt is not None and str(tt) not in SUDOKU_TABLE_TYPES:
+        r.err(w, f"sudoku.table-type=`{tt}` 无效；可用 "
+                 f"{', '.join(sorted(SUDOKU_TABLE_TYPES))}")
+    ct = d.get("custom-table")
+    if ct is not None and not _sudoku_custom_table_ok(ct):
+        r.err(w, f"sudoku.custom-table=`{ct}` 必须是 2 个 x、2 个 p、4 个 v 的 8 字符串")
+    cts = d.get("custom-tables")
+    if cts is not None:
+        if not isinstance(cts, list) or not cts:
+            r.err(w, "sudoku.custom-tables 必须是非空列表")
+        else:
+            for one in cts:
+                if not _sudoku_custom_table_ok(one):
+                    r.err(w, f"sudoku.custom-tables 里的 `{one}` 格式无效")
+    hm = d.get("httpmask")
+    if hm is not None:
+        if not isinstance(hm, dict):
+            r.err(w, "sudoku.httpmask 必须是 map")
+        else:
+            allowed = SUDOKU_HTTPMASK_LISTENER if listener else SUDOKU_HTTPMASK_PROXY
+            check_keys(hm, allowed, f"{w}.httpmask", r)
+            mode = str(hm.get("mode") or "")
+            if mode not in SUDOKU_HTTP_MASK_MODES:
+                r.err(w, f"sudoku.httpmask.mode=`{mode}` 无效；可用 "
+                         f"legacy/stream/poll/auto/ws")
+            pr = str(hm.get("path-root") or "").strip()
+            if pr and ("/" in pr.strip("/") or not re.fullmatch(r"[A-Za-z0-9_-]+", pr.strip("/"))):
+                r.err(w, "sudoku path-root 只能是单段字母/数字/_/-")
+    mode = d.get("http-mask-mode")
+    if mode is not None and str(mode) not in SUDOKU_HTTP_MASK_MODES:
+        r.err(w, f"sudoku.http-mask-mode=`{mode}` 无效；可用 legacy/stream/poll/auto/ws")
+    mux = d.get("multiplex")
+    if mux is not None and str(mux) not in SUDOKU_MUX_MODES:
+        r.err(w, f"sudoku.multiplex=`{mux}` 无效；可用 off/auto/on")
+    if listener:
+        port = d.get("port")
+        if isinstance(port, str) and "-" in port:
+            r.err(w, "sudoku listener 只支持单端口（文档明确 single port）")
+
+
 def check_listeners(cfg, r: Report):
     for i, it in enumerate(cfg.get("listeners") or []):
         if not isinstance(it, dict):
@@ -578,6 +777,12 @@ def check_listeners(cfg, r: Report):
             if us is not None and not isinstance(us, list):
                 r.err(w, f"{t} 的 users 必须是 list（{{username: ...}}），"
                          f"写成 map 会硬报错")
+        if t == "snell":
+            _check_snell_common(it, w, r, listener=True)
+        elif t == "mieru":
+            _check_mieru_common(it, w, r, listener=True)
+        elif t == "sudoku":
+            _check_sudoku_common(it, w, r, listener=True)
         for opt in ("ws-opts", "grpc-opts", "http-opts", "h2-opts",
                     "reality-opts", "xhttp-opts"):
             if isinstance(it.get(opt), dict):
@@ -716,6 +921,12 @@ def check_proxies(cfg, r: Report):
             r.err(w, "masquerade 仅 listener 端支持")
         if t == "vmess" and "ws-headers" in p:
             r.err(w, "vmess 不支持 ws-headers（用 ws-opts.headers）")
+        if t == "snell":
+            _check_snell_common(p, w, r, listener=False)
+        elif t == "mieru":
+            _check_mieru_common(p, w, r, listener=False)
+        elif t == "sudoku":
+            _check_sudoku_common(p, w, r, listener=False)
         # 死字段: 内核保留 yaml tag 但代码从不读取, 写了对错都没提示, 功能静默失效
         for k in p:
             if (t, k) in DEAD_FIELDS:
