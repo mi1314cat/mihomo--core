@@ -47,7 +47,7 @@ TWICE=$(M_ROOT="$TMPD" bash -c 'source src/lib/env.sh 2>/dev/null; a=$(m_node_ta
     || bad "幂等 (得到 '$TWICE')"
 # 关掉旗帜时名字照旧（不是变空）
 GOT=$(M_ROOT="$TMPD" M_SKIP_FLAG=1 bash -c 'source src/lib/env.sh 2>/dev/null; m_node_tag AnyTLS 01 tls' 2>/dev/null)
-[[ "$GOT" == "mAnyTLS01-TLS" ]] && ok "M_SKIP_FLAG=1 时名字照旧 ($GOT)" \
+[[ "$GOT" == "M-AnyTLS01-TLS" ]] && ok "M_SKIP_FLAG=1 时名字照旧 ($GOT)" \
     || bad "M_SKIP_FLAG=1 (得到 '$GOT')"
 # 前缀可改（M_TAG_PREFIX）
 GOT=$(run_tag "hk-" AnyTLS 01 tls)
