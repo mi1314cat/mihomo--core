@@ -833,7 +833,7 @@ except Exception as _e:
 kept, dropped, malformed = [], [], []
 for p in d["proxies"]:
     if (not isinstance(p, dict) or not p.get("name") or not p.get("type")
-            or "server" not in p or "port" not in p):
+            or "server" not in p or ("port" not in p and "port-range" not in p)):
         malformed.append(p.get("name", "(无名)") if isinstance(p, dict) else "(格式错误)")
         continue
     t = str(p.get("type", "")).lower()
@@ -872,6 +872,11 @@ with open(tmp, "w", encoding="utf-8") as fh:
     _ps = []
     for _p in d["proxies"]:
         _p2, _dd = _v.strip_unknown(_p)
+        # 类型名必须小写：mihomo 的注册表是大小写敏感的 ("Snell" 会被
+        # 当成未知类型，**整份 provider** 归零)。上游过滤已按小写判断，
+        # 这里落盘前统一，避免"过滤通过、内核拒收"。
+        if isinstance(_p2, dict) and isinstance(_p2.get("type"), str):
+            _p2["type"] = _p2["type"].lower()
         _dropped += len(_dd)
         _ps.append(_p2)
     if _dropped:
@@ -1161,11 +1166,16 @@ try:
                 with urllib.request.urlopen(
                         "http://127.0.0.1:%d/providers/proxies/chk" % ctrl, timeout=3) as r:
                     n = len((json.load(r) or {}).get("proxies") or [])
-                break
+                # ★ 不能"API 一响应就 break"：内核的 API 先起来、provider
+                #   后加载，第一个响应里的 proxies 往往是空列表。原来这里
+                #   直接 break，于是 31 个节点的订阅被判成"内核一个都没加载"，
+                #   导入被拒（实测）。等到非空，或等到超时再如实返回 0。
+                if n > 0:
+                    break
             except Exception:                    # noqa: BLE001
                 if p.poll() is not None:         # 内核已退出 → 不用再等
                     break
-                time.sleep(0.25)
+            time.sleep(0.25)
     finally:
         p.kill(); log.close()
     print(n)
