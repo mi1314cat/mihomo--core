@@ -426,12 +426,11 @@ fw_close_node_file() {
 # 只认 listeners 段下的 port:, 不碰别的字段 —— 节点配置里还有 users.uuid、
 # ws path 等, 误当端口会把防火墙搞乱。
 #
-# ★ port 是**字符串**, 内核按 common/utils/ranges.go 解析, 支持两种多端口
-#   写法: `port: "31000,31001"` 和 `port: "31000-31001"`。原来只取这一行里
-#   的**第一个**数字, 于是 XHTTP 上下行分离档位 (src/conf/all.sh
-#   g_vless_xhttp_split, port: "A,B") 的下行端口永远不会被放行 ——
-#   节点在服务端看得见、在客户端连不上。这里把该行里所有数字都吐出来,
-#   范围写法也就顺带覆盖了 (31000-31001 -> 31000 和 31001)。
+# 支持三种写法 (内核 common/utils/ranges.go):
+#   `port: 20001` / `port: "20001-20010"` / `port: "31000,31001"`
+# 区间逐端口展开 (单次最多 200 个), 逗号列表逐个取出。原实现只取该行第一个
+# 数字: Mieru 区间只放行首端口、XHTTP 上下行分离档位 (port: "A,B") 的下行
+# 端口永远不放行 —— 节点看得见、客户端连不上。
 fw_ports_in_file() {
     local f="$1"
     [[ -f "$f" ]] || return 0
@@ -441,9 +440,21 @@ fw_ports_in_file() {
         inl && /^[[:space:]]*-?[[:space:]]*port:/ {
             line = $0
             sub(/^[^:]*:[[:space:]]*/, "", line)   # 去掉 "port:"
-            gsub(/"/, "", line)                     # 去掉引号
-            n = split(line, parts, /[^0-9]+/)       # 逗号/斜杠/连字符都当分隔
-            for (i = 1; i <= n; i++) if (parts[i] != "") print parts[i]
+            gsub(/"/, "", line)                    # 去掉双引号
+            gsub(/\047/, "", line)                 # 去掉单引号
+            gsub(/[[:space:]]/, "", line)
+            n = split(line, parts, ",")
+            for (i = 1; i <= n; i++) {
+                part = parts[i]
+                if (part ~ /^[0-9]+$/) { print part; continue }
+                if (part ~ /^[0-9]+-[0-9]+$/) {
+                    split(part, ab, "-")
+                    lo = ab[1] + 0; hi = ab[2] + 0
+                    if (hi < lo) { t = lo; lo = hi; hi = t }
+                    if (hi - lo > 199) hi = lo + 199
+                    for (pp = lo; pp <= hi; pp++) print pp
+                }
+            }
         }
     ' "$f" | awk '!seen[$0]++'
 }
