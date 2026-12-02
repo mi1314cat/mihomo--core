@@ -68,8 +68,10 @@ core_list_tags() {
 core_current_version() {
     local bin="$1"
     [[ -x "$bin" ]] || { printf '未安装\n'; return 1; }
-    "$bin" -v 2>/dev/null | head -1 \
-        | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1
+    # 不用 head: 调用方可能开着 pipefail，mihomo 写第二行时 head 提前退出
+    # 会让整条管道返回 141 —— 函数明明取到了版本却被判成失败。
+    "$bin" -v 2>/dev/null | awk 'NR==1' \
+        | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | awk 'NR==1'
 }
 
 # 版本号比较: a 比 b 新返回 0

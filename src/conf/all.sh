@@ -611,7 +611,7 @@ record() {  # record <协议> <端口> <状态> <说明>
 
 # vmess-mkcp / vmess-mekya 列出但**默认不生成** (要 ALL_MKCP=1)。
 # 放在这里是为了让 `--only vmess-mkcp` 能被点名单独生成, 而不必先改默认集。
-ALL_GEN_IDS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-split xhttp-cdn hysteria2 tuicv5 anytls ss snell mieru sudoku"
+ALL_GEN_IDS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-split xhttp-cdn hysteria2 tuicv5 anytls ss snell snell-v6 mieru sudoku"
 
 # --only 的 token 必须能对上真实标识符。原来的 want() 对不匹配的 token 静默
 # 返回 false, 于是 `--only tuic` (真名 tuicv5) 会安静地什么都不生成,
@@ -1913,6 +1913,39 @@ proxies:
 EOF
 }
 
+g_snell_v6() {
+    # Snell v6: v4 record 层 + PSK 派生整形 profile。
+    # mode 必须与服务端一致; 这里用最稳的 default（完整整形）。
+    # 需要内核 >= v1.19.34; all.sh 的默认 gen 已按版本决定是否调用。
+    local psk="${UUID//-/}"
+NODE_TAG="$(m_node_tag Snell "$1" plain v6)"
+    cat > "$3" <<EOF
+# 由 all.sh 一键生成 (Snell v6)
+listeners:
+  - name: $NODE_TAG
+    type: snell
+    listen: "::"
+    port: $2
+    psk: "$psk"
+    version: 6
+    mode: default
+    udp: true
+EOF
+NODE_TAG="$(m_node_tag Snell "$1" plain v6)"
+    cat > "$4" <<EOF
+proxies:
+  - name: $NODE_TAG
+    type: snell
+    server: $PUBLIC_IP
+    port: $2
+    psk: "$psk"
+    version: 6
+    mode: default
+    udp: true
+    reuse: true
+EOF
+}
+
 g_mieru() {
     # 服务端 listener 与客户端必须用同一组 username/password/transport。
     local user="mieru_$1" pass="${UUID//-/}"
@@ -2626,7 +2659,12 @@ gen anytls         "AnyTLS"         0 1 anytls    g_anytls
 #   * Mieru TCP (mihomo 原生; 不装 mita)
 #   * Sudoku UUID 共享密钥 + AEAD + HTTPMask legacy (mihomo 原生)
 # 都不需要证书, 所以不参与 --no-tls 跳过逻辑。
-gen snell          "Snell"          0 0 snell     g_snell
+gen snell          "Snell v4"       0 0 snell     g_snell
+if m_kernel_at_least 1.19.34; then
+    gen snell-v6   "Snell v6"       0 0 snell     g_snell_v6
+else
+    record "Snell v6" "-" "跳过" "内核 < v1.19.34 不支持 Snell v6"
+fi
 gen mieru          "Mieru"          0 0 mieru     g_mieru
 gen sudoku         "Sudoku"         0 0 sudoku    g_sudoku
 # Shadowsocks 仍是**无加密**且已有更好替代, 继续留在显式开关后面。
