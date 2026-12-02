@@ -457,11 +457,11 @@ m_cert_gc() {
 #   照搬实现而不是过期注释。
 #
 # m_node_tag <协议> <索引> <形态:reality|tls|plain> [方案标签]
-# 例: m_node_tag VLESS 01 tls        → mVLESS01-TLS
-#     m_node_tag VLESS 01 reality     → mVLESS01-REALITY
-#     m_node_tag Trojan 02 plain ECH  → mTrojan02-plain-ECH
+# 例: m_node_tag VLESS 01 tls        → M-VLESS01-TLS
+#     m_node_tag VLESS 01 reality     → M-VLESS01-REALITY
+#     m_node_tag Trojan 02 plain ECH  → M-Trojan02-plain-ECH
 #
-# 统一前缀 m: 客户端里 mihomo-core 生成的节点一律以 m 开头, 和别的项目/手工
+# 统一前缀 M-: 客户端里 mihomo-core 生成的节点一律以 M- 开头, 和别的项目/手工
 # 加的节点一眼分得开。要改前缀设 M_TAG_PREFIX 即可, 留空则不加。
 # ---------------------------------------------------------------- 旗帜
 #
@@ -586,7 +586,10 @@ m_node_tag() {
     # base 不自带前导连字符, 分隔统一在这里加 —— 否则容易拼出双横线
     # 前缀。用 ${VAR-m} 而不是 ${VAR:-m}: 前者只在"未设置"时用默认值,
     # 后者把显式设成空串也当未设置 —— 那样 M_TAG_PREFIX="" 关不掉前缀。
-    local pfx="${M_TAG_PREFIX-m}"
+    # 2026-10-18 统一命名约定: 旗帜 + 内核默认值 + 协议形态。
+    # M 内核默认值 = "M-" → 🇺🇸 M-AnyTLS01-TLS; 自定义设 M_TAG_PREFIX 即可
+    # (留空 = 不要前缀)。以前默认是小写 "m", 与 X("X-") / SB("SB-") 不一致。
+    local pfx="${M_TAG_PREFIX-M-}"
     local tag
     if [[ -n "$extra" ]]; then
         tag="${pfx}${proto}${idx}-${base}-${extra}"

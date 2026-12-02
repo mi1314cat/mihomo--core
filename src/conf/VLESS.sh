@@ -43,7 +43,7 @@ PUB_DIR="$OUT_DIR/pub"
 
 # ================================
 # 传输 / 选配默认值 (重建时 read_features 会从片段注释回填)
-#   VLESS_TRANSPORT : ws | xhttp | grpc | h2 | tcp
+#   VLESS_TRANSPORT : ws | xhttp | grpc | tcp   (h2 已移除: listener 侧不存在)
 #   XHTTP_LEVEL     : std | strong | max   (x-padding 抗探测档位)
 #   CLIENT_FP       : client-fingerprint 取值 (adapter/outbound/vless.go:90)
 # ================================
@@ -301,20 +301,31 @@ render_xhttp_pad() {
 #   ws    -> ws-path            (:16)
 #   xhttp -> xhttp-config       (:17)
 #   grpc  -> grpc-service-name  (:18)
-#   h2    -> 无此字段; tcp -> 无传输键
+#   tcp   -> 无传输键
 #   sing_vless 只在 ws-path / grpc-service-name / xhttp-config 非空时注册 HTTP handler
 #   (listener/sing_vless/server.go:167 / :181 / :199-239), 否则 httpServer.Handler 为 nil,
-#   每条连接直接走裸 VLESS (server.go:276-284)。=> listener 端结构性没有 h2。
+#   每条连接直接走裸 VLESS (server.go:276-284)。
+#   ★ listener 端**结构性没有 h2**: 内核没有这个字段, 菜单也因此不再提供
+#     (2026-11 起; 旧版菜单第 4 项会把 h2 改道给 gRPC)。见下面 render_transport
+#     开头的兜底。
 #
 # proxy 侧 (adapter/outbound/vless.go:72 + :78-82):
 #   ws    -> network: ws    + ws-opts{path,headers.Host}
 #   xhttp -> network: xhttp + xhttp-opts{mode,path,x-padding-*}
 #   grpc  -> network: grpc  + grpc-opts{grpc-service-name}
-#   h2    -> network: h2    + h2-opts{host[],path}
-#            ⚠️ h2-opts.host 为空会被注入 ["www.example.com"] (adapter/outbound/vless.go:561-564)
 #   tcp   -> network: tcp   (default 分支, vless.go:258-262)
+#   (客户端**有** h2 + h2-opts, 那是 outbound-only 的能力; 本脚本没有能与之
+#    配对的 listener, 所以不生成 h2 节点。)
 # ================================================================
 render_transport() {
+    # ★ 最后一道兜底: h2 在 listener 侧不存在。菜单已删除该选项, 但
+    #   ① 外部预置 (M_PRESET_TR) ② 重建时从旧片段注释读回的
+    #   `# transport: h2` 仍可能把 h2 递进来。这里统一改道 gRPC,
+    #   绝不产出"客户端 h2 / 服务端裸 VLESS"这种永远握手失败的死节点。
+    if [[ "$VLESS_TRANSPORT" == "h2" ]]; then
+        print_warn "h2 没有对应的服务端实现 (listener/inbound/vless.go:12-30 无该字段), 已改道 gRPC"
+        VLESS_TRANSPORT="grpc"
+    fi
     LISTENER_TRANSPORT_BLOCK=""
     CLIENT_TRANSPORT_BLOCK=""
     case "$VLESS_TRANSPORT" in
@@ -342,14 +353,6 @@ ${XHTTP_PAD_FIELDS}"
             CLIENT_TRANSPORT_BLOCK="    network: grpc
     grpc-opts:
       grpc-service-name: $GRPC_SERVICE"
-            ;;
-        h2)
-            # listener 无 h2 字段 (上面注释已说明), 客户端仍按内核结构输出
-            CLIENT_TRANSPORT_BLOCK="    network: h2
-    h2-opts:
-      host:
-        - $CLIENT_HOST
-      path: $H2_PATH"
             ;;
         *)
             # tcp: 裸 TCP, 两侧都不写任何传输键
@@ -457,10 +460,10 @@ EOF
 # ================================
 # 特性询问（模式 + mTLS + smux）
 # 选择持久化到 config.d 片的注释行:
-#   # transport: ws|xhttp|grpc|h2|tcp
+#   # transport: ws|xhttp|grpc|tcp   (旧片段可能仍是 h2, read_features 会改道 gRPC)
 #   # xhttp-level: std|strong|max      (仅 xhttp)
 #   # client-fp: <client-fingerprint>
-#   # h2-path: /<path>                 (仅 h2, listener 无处存放只能记注释)
+#   # h2-path: /<path>                 (仅旧片段遗留, 新节点不再写)
 #   # access: cdn|nginx
 #   # mtls: true
 #   # ech: true
@@ -469,7 +472,7 @@ EOF
 # ================================
 ask_features() {
     local yn
-    VLESS_TRANSPORT="ws"  # ws | xhttp | grpc | h2 | tcp
+    VLESS_TRANSPORT="ws"  # ws | xhttp | grpc | tcp   (h2 不提供)
     XHTTP_LEVEL="std"
     CLIENT_FP="chrome"
     ACCESS_MODE="cdn"    # cdn(CF直连 0.0.0.0) | nginx(nginx转发 127.0.0.1)
@@ -488,15 +491,13 @@ ask_features() {
     echo "  1) WS (WebSocket, CDN 最兼容, 推荐)" >&2
     echo "  2) XHTTP (XHTTP+CDN, 抗识别更强, 需 Cloudflare 支持)" >&2
     echo "  3) gRPC (HTTP/2 多路复用, 无 CDN 场景)" >&2
-    echo "  4) HTTP/2 (h2, 直连)" >&2
-    echo "  5) 裸 TCP (raw)" >&2
+    echo "  4) 裸 TCP (raw)" >&2
     printf "  选择 (默认1): " >&2
     read -r yn
     case "$(clean_input "$yn")" in
         2) VLESS_TRANSPORT="xhttp" ;;
         3) VLESS_TRANSPORT="grpc" ;;
-        4) VLESS_TRANSPORT="h2" ;;
-        5) VLESS_TRANSPORT="tcp" ;;
+        4) VLESS_TRANSPORT="tcp" ;;
         *) VLESS_TRANSPORT="ws" ;;
     esac
     fi   # ← 预置分支结束
@@ -673,6 +674,13 @@ read_features() {
     BRUTAL_ENABLED=false
     if grep -qE "^[[:space:]]*# transport: (ws|xhttp|grpc|h2|tcp)" "$f"; then
         VLESS_TRANSPORT=$(grep -oE "^[[:space:]]*# transport: (ws|xhttp|grpc|h2|tcp)" "$f" | awk '{print $3}')
+    fi
+    # 旧片段可能留着 `# transport: h2` (旧菜单提供过这一档)。listener 侧
+    # 结构性没有 h2, 重建时若照原样渲染 = 客户端 h2 + 服务端裸 VLESS,
+    # 必然握手失败 —— 在这里就改道 gRPC。
+    if [[ "$VLESS_TRANSPORT" == "h2" ]]; then
+        print_warn "旧片段记录的是 transport: h2, 但 listener 侧无 h2 实现, 重建时改道 gRPC"
+        VLESS_TRANSPORT="grpc"
     fi
     if grep -qE "^[[:space:]]*# xhttp-level: (std|strong|max)" "$f"; then
         XHTTP_LEVEL=$(grep -oE "^[[:space:]]*# xhttp-level: (std|strong|max)" "$f" | awk '{print $3}')

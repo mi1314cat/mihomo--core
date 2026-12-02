@@ -426,9 +426,11 @@ fw_close_node_file() {
 # 只认 listeners 段下的 port:, 不碰别的字段 —— 节点配置里还有 users.uuid、
 # ws path 等, 误当端口会把防火墙搞乱。
 #
-# 支持 `port: 20001` 与 `port: "20001-20010"` 两种写法 (mieru listener 的
-# port 支持区间)。区间逐端口展开, 单次最多 200 个 —— 防止误写一个
-# 1-65535 把防火墙拖死。调用方本来就是一个端口一行, 语义不变。
+# 支持三种写法 (内核 common/utils/ranges.go):
+#   `port: 20001` / `port: "20001-20010"` / `port: "31000,31001"`
+# 区间逐端口展开 (单次最多 200 个), 逗号列表逐个取出。原实现只取该行第一个
+# 数字: Mieru 区间只放行首端口、XHTTP 上下行分离档位 (port: "A,B") 的下行
+# 端口永远不放行 —— 节点看得见、客户端连不上。
 fw_ports_in_file() {
     local f="$1"
     [[ -f "$f" ]] || return 0
@@ -437,19 +439,24 @@ fw_ports_in_file() {
         /^[a-zA-Z]/  { inl = 0 }          # 出了顶层就退出 listeners 段
         inl && /^[[:space:]]*-?[[:space:]]*port:/ {
             line = $0
-            sub(/^[^:]*:[[:space:]]*/, "", line)
-            gsub(/["'\'']/, "", line)
-            sub(/[[:space:]]+$/, "", line)
-            if (line ~ /^[0-9]+$/) { print line; next }
-            if (line ~ /^[0-9]+-[0-9]+$/) {
-                split(line, ab, "-")
-                lo = ab[1] + 0; hi = ab[2] + 0
-                if (hi < lo) { t = lo; lo = hi; hi = t }
-                if (hi - lo > 199) hi = lo + 199
-                for (p = lo; p <= hi; p++) print p
+            sub(/^[^:]*:[[:space:]]*/, "", line)   # 去掉 "port:"
+            gsub(/"/, "", line)                    # 去掉双引号
+            gsub(/\047/, "", line)                 # 去掉单引号
+            gsub(/[[:space:]]/, "", line)
+            n = split(line, parts, ",")
+            for (i = 1; i <= n; i++) {
+                part = parts[i]
+                if (part ~ /^[0-9]+$/) { print part; continue }
+                if (part ~ /^[0-9]+-[0-9]+$/) {
+                    split(part, ab, "-")
+                    lo = ab[1] + 0; hi = ab[2] + 0
+                    if (hi < lo) { t = lo; lo = hi; hi = t }
+                    if (hi - lo > 199) hi = lo + 199
+                    for (pp = lo; pp <= hi; pp++) print pp
+                }
             }
         }
-    ' "$f"
+    ' "$f" | awk '!seen[$0]++'
 }
 
 # 扫描整个配置目录, 为所有节点端口放行 —— 供"一键补齐"用。
