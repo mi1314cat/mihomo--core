@@ -455,6 +455,8 @@ rules:
                          % (ind, ind, typ))
         _m3, _pn3 = collect_fragments(_d)
         _d3 = yaml.safe_load(_m3)
+        if not isinstance(_d3, dict):
+            _d3 = {}
         _ps3 = _d3.get("proxies") or []
         ck(len(_ps3) == 1, "同名节点被去重成 1 个")
         ck(_ps3 and _ps3[0].get("type") == "socks5",
