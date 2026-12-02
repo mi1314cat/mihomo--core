@@ -177,7 +177,7 @@ PROTO_HINTS=(
     "QUIC (UDP) · 仅 TLS"
     "QUIC (UDP) · 仅 TLS, 不支持 Reality"
     "TCP · 仅 TLS"
-    "v3/v4/v5 · UDP · obfs http/tls"
+    "v4/v5/v6 · UDP · v6 mode；v3 兼容"
     "TCP/UDP · 端口或区间 · 多路复用"
     "UUID 或 ED25519 · AEAD · HTTPMask"
 )
