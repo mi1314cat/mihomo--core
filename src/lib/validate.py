@@ -67,6 +67,14 @@ LISTENER_FORBIDDEN = {
     "packet-encoding": "packet-encoding 仅支持 proxy 端",
     "packet-addr": "仅支持 proxy 端",
     "xudp": "仅支持 proxy 端",
+    # ★ xhttp 的两个键分属两侧，写错一侧内核静默忽略：
+    #   listener 只有 xhttp-config（listener/inbound/vless.go:17），
+    #   xhttp-opts / download-settings 只存在于 proxy（adapter/outbound/vless.go:78-118）。
+    "xhttp-opts": "listener 端请用 xhttp-config（xhttp-opts 仅 proxy 端有效）",
+    # listener 端结构性没有 h2（listener/inbound/vless.go:12-30 无该字段），
+    # 客户端写 network: h2 而服务端什么都不写 = 永远握手失败。
+    "h2-opts": "listener 端没有 h2 传输；h2-opts 仅 proxy 端有效（且无服务端可配对）",
+    "http-opts": "listener 端请用 ws-path / grpc-service-name / xhttp-config",
 }
 
 # =============================================================
@@ -350,17 +358,77 @@ TRANSPORT_OPTS = {
         "sc-max-each-post-bytes", "sc-min-posts-interval-ms",
         "reuse-settings", "download-settings",
     },
+    # listener 侧 xhttp-config —— 逐键对照 listener/inbound/vless.go:XHTTPConfig
+    # (21 个 tag)。**绝不能**从上面的 xhttp-opts 继承：那会放行
+    # download-settings / reuse-settings / headers / no-grpc-header /
+    # session-table / session-length / sc-min-posts-interval-ms 这些
+    # 只有 proxy 才有的键，而它们在 listener 上会被内核静默忽略 ——
+    # 这正是"严格校验通过、节点却连不上"那一类事故的入口。
+    "xhttp-config": {
+        "path", "host", "mode",
+        "x-padding-bytes", "x-padding-obfs-mode", "x-padding-key",
+        "x-padding-header", "x-padding-placement", "x-padding-method",
+        "uplink-http-method",
+        "session-placement", "session-key", "seq-placement", "seq-key",
+        "uplink-data-placement", "uplink-data-key", "uplink-chunk-size",
+        "no-sse-header", "sc-stream-up-server-secs", "sc-max-buffered-posts",
+        "sc-max-each-post-bytes",
+    },
 }
 # XHTTP 嵌套子结构 (adapter/outbound/vless.go:XHTTPReuseSettings)
 XHTTP_REUSE_OPTS = {"max-concurrency", "max-connections", "c-max-reuse-times",
                     "h-max-request-times", "h-max-reusable-secs", "h-keep-alive-period"}
 
-TRANSPORT_OPTS["xhttp-config"] = TRANSPORT_OPTS["xhttp-opts"] | {
-    "no-sse-header", "x-padding-bytes", "x-padding-obfs-mode", "x-padding-key",
-    "x-padding-header", "x-padding-placement", "x-padding-method",
-    "session-placement", "session-key", "seq-placement", "seq-key",
-    "uplink-data-placement", "uplink-data-key", "uplink-chunk-size",
-    "sc-stream-up-server-secs", "sc-max-buffered-posts", "sc-max-each-post-bytes"}
+# 只存在于 proxy 侧的 xhttp 键。写在 listener 的 xhttp-config 上是 ERROR
+# （内核不报错、只丢弃 => 生成器会以为功能已开）。
+XHTTP_CONFIG_OUTBOUND_ONLY = {
+    "download-settings": "download-settings 只有 proxy 端实现（upload/download 分离必须由客户端指到另一个入口）；listener 上写它会被静默丢弃",
+    "reuse-settings": "reuse-settings（XMUX）只有 proxy 端实现",
+    "headers": "headers 只有 proxy 端 xhttp-opts 有（listener 用 host）",
+    "no-grpc-header": "no-grpc-header 只有 proxy 端有",
+    "session-table": "session-table 只有 proxy 端有",
+    "session-length": "session-length 只有 proxy 端有",
+    "sc-min-posts-interval-ms": "sc-min-posts-interval-ms 只有 proxy 端有（listener 侧叫 sc-stream-up-server-secs）",
+}
+
+# adapter/outbound/vless.go:XHTTPDownloadSettings —— 一份 proxy 定义 + xhttp 的
+# path/host/headers/reuse-settings。**没有 mode / security / network**：
+# 明文是 tls: false，安全层 realities/stls 用各自的 *-opts 子块表达。
+XHTTP_DOWNLOAD_SETTINGS_KEYS = {
+    # xhttp part
+    "path", "host", "headers", "reuse-settings",
+    # proxy part
+    "server", "port", "tls", "alpn", "ech-opts", "shadow-tls-opts",
+    "restls-opts", "jls-opts", "reality-opts", "skip-cert-verify",
+    "name-cert-verify", "fingerprint", "certificate", "private-key",
+    "servername", "client-fingerprint",
+}
+
+# -------------------------------------------------------------
+# listener 嵌套块（mkcp-config / mekya-config / mux-option /
+# reality-config / shadow-tls）—— 都是 listener/inbound/*.go 的 inbound tag。
+# 以前这几块**完全没有校验**：mekya-config.up/down、mkcp-config.read-buffer-size
+# 这种不存在的键一路"严格校验通过"。
+# -------------------------------------------------------------
+MKCP_CONFIG_KEYS = {"enable", "mtu", "tti", "uplink-capacity", "downlink-capacity",
+                    "congestion", "write-buffer", "read-buffer", "seed", "header"}
+MKCP_OPTS_KEYS = MKCP_CONFIG_KEYS - {"enable"}          # adapter/outbound/vmess.go:91-101
+MEKYA_CONFIG_KEYS = {"enable", "url", "h2-pool-size", "max-write-delay",
+                     "max-request-size", "polling-interval-initial",
+                     "max-write-size", "max-write-duration-ms",
+                     "max-simultaneous-write-connection", "packet-writing-buffer",
+                     "kcp"}
+MEKYA_OPTS_KEYS = MEKYA_CONFIG_KEYS - {"enable"}        # adapter/outbound/vmess.go:117-128
+MUX_OPTION_KEYS = {"padding", "brutal"}
+BRUTAL_KEYS = {"enabled", "up", "down"}
+REALITY_CONFIG_KEYS = {"dest", "private-key", "short-id", "server-names",
+                       "max-time-difference", "proxy",
+                       "limit-fallback-upload", "limit-fallback-download"}
+REALITY_LIMIT_FALLBACK_KEYS = {"after-bytes", "bytes-per-sec", "burst-bytes-per-sec"}
+SHADOW_TLS_KEYS = {"enable", "version", "password", "users", "handshake",
+                   "handshake-for-server-name", "strict-mode", "wildcard-sni"}
+SHADOW_TLS_USER_KEYS = {"name", "password"}
+SHADOW_TLS_HANDSHAKE_KEYS = {"dest", "proxy"}
 
 GROUP_TYPES = {"select", "url-test", "fallback", "load-balance"}
 GROUP = {
@@ -427,7 +495,7 @@ REMOVED_EXEMPT = {("openvpn", "ca")}
 _ALLOWED_NORM: dict = {}
 
 
-def check_keys(d, allowed, where, r: Report, ctx="", owner=""):
+def check_keys(d, allowed, where, r: Report, ctx="", owner="", unknown_is_error=False):
     if not isinstance(d, dict):
         return
     _key = id(allowed)
@@ -453,8 +521,15 @@ def check_keys(d, allowed, where, r: Report, ctx="", owner=""):
         if nk in _ALLOWED_NORM.get(id(allowed), frozenset()) or nk in allowed:
             continue
         near = _closest(k, allowed)
-        r.warn(where, f"未知键 `{k}`（内核会静默忽略）"
-                      + (f"；是否想写 `{near}`？" if near else ""))
+        msg = (f"未知键 `{k}`（内核会静默忽略）"
+               + (f"；是否想写 `{near}`？" if near else ""))
+        # 嵌套块 (xhttp-config / mkcp-config / mekya-config / mux-option /
+        # reality-config / shadow-tls) 里写错键 = 该功能静默失效, 与顶层
+        # "多带一个无害键" 不是一个量级 —— 那里必须报 ERROR 才算拦住。
+        if unknown_is_error:
+            r.err(where, msg + " 该块是功能开关, 键名错误等于功能不存在")
+        else:
+            r.warn(where, msg)
 
 
 def strip_unknown(proxy: dict) -> tuple:
@@ -709,10 +784,95 @@ def check_listeners(cfg, r: Report):
         elif t == "sudoku":
             _check_sudoku_common(it, w, r, listener=True)
         for opt in ("ws-opts", "grpc-opts", "http-opts", "h2-opts",
-                    "reality-opts", "xhttp-config", "xhttp-opts"):
+                    "reality-opts", "xhttp-opts"):
             if isinstance(it.get(opt), dict):
                 check_keys(it[opt], TRANSPORT_OPTS.get(opt, set()),
                            f"{w}.{opt}", r)
+        _check_listener_nested(it, w, r)
+
+
+def _check_listener_nested(it: dict, w: str, r: Report) -> None:
+    """listener 侧嵌套块的键名校验。
+
+    这几块以前**完全没有校验**（TRANSPORT_OPTS 只覆盖 ws/grpc/http/h2/
+    reality/xhttp 的顶层键），于是 `mkcp-config.read-buffer-size`、
+    `mekya-config.up/down` 这些内核里根本不存在的键一路"严格校验通过"。
+    这些块是功能开关本身，键写错 = 功能静默不存在，所以未知键报 ERROR。
+    """
+    # xhttp-config —— 逐键对照 listener/inbound/vless.go:XHTTPConfig
+    xc = it.get("xhttp-config")
+    if isinstance(xc, dict):
+        ww = f"{w}.xhttp-config"
+        check_keys(xc, TRANSPORT_OPTS["xhttp-config"], ww, r, unknown_is_error=True)
+        for k, hint in XHTTP_CONFIG_OUTBOUND_ONLY.items():
+            if _norm_key(k) in {_norm_key(x) for x in xc}:
+                r.err(ww, f"`{k}` 是 proxy 端字段 — {hint}")
+
+    # mkcp-config —— listener/inbound/mkcp.go:5-16
+    mk = it.get("mkcp-config")
+    if isinstance(mk, dict):
+        ww = f"{w}.mkcp-config"
+        check_keys(mk, MKCP_CONFIG_KEYS, ww, r, unknown_is_error=True)
+        if not mk.get("enable"):
+            r.warn(ww, "缺 `enable: true`：内核不会启用 mKCP，listener 会退化成"
+                       "普通 TCP（listener/sing_vmess/server.go:247-263）")
+
+    # mekya-config —— listener/inbound/mekya.go:5-17（kcp 是嵌套 MKCP 块）
+    my = it.get("mekya-config")
+    if isinstance(my, dict):
+        ww = f"{w}.mekya-config"
+        check_keys(my, MEKYA_CONFIG_KEYS, ww, r, unknown_is_error=True)
+        if not my.get("enable"):
+            r.warn(ww, "缺 `enable: true`：内核不会启用 Mekya，listener 会退化成"
+                       "普通 TCP（listener/sing_vmess/server.go:277-282）")
+        if isinstance(my.get("kcp"), dict):
+            check_keys(my["kcp"], MKCP_CONFIG_KEYS, f"{ww}.kcp", r,
+                       unknown_is_error=True)
+
+    # mux-option —— listener/inbound/mux.go:5-14 -> listener/sing/sing.go:84-90
+    mo = it.get("mux-option")
+    if isinstance(mo, dict):
+        ww = f"{w}.mux-option"
+        check_keys(mo, MUX_OPTION_KEYS, ww, r, unknown_is_error=True)
+        if isinstance(mo.get("brutal"), dict):
+            check_keys(mo["brutal"], BRUTAL_KEYS, f"{ww}.brutal", r,
+                       unknown_is_error=True)
+
+    # reality-config —— listener/inbound/reality.go:5-15
+    rc = it.get("reality-config")
+    if isinstance(rc, dict):
+        ww = f"{w}.reality-config"
+        check_keys(rc, REALITY_CONFIG_KEYS, ww, r, unknown_is_error=True)
+        # dest/private-key/short-id/server-names 的 tag **没有 omitempty**
+        # => 缺一个内核就硬报 "'reality-config' has unset fields"。
+        for req in ("dest", "private-key", "short-id", "server-names"):
+            if req not in rc:
+                r.err(ww, f"缺少必填键 `{req}`（内核硬失败：has unset fields）")
+        for lf in ("limit-fallback-upload", "limit-fallback-download"):
+            if isinstance(rc.get(lf), dict):
+                check_keys(rc[lf], REALITY_LIMIT_FALLBACK_KEYS, f"{ww}.{lf}", r,
+                           unknown_is_error=True)
+
+    # shadow-tls —— listener/inbound/shadowtls.go:7-17
+    st = it.get("shadow-tls")
+    if isinstance(st, dict):
+        ww = f"{w}.shadow-tls"
+        check_keys(st, SHADOW_TLS_KEYS, ww, r, unknown_is_error=True)
+        if isinstance(st.get("handshake"), dict):
+            check_keys(st["handshake"], SHADOW_TLS_HANDSHAKE_KEYS,
+                       f"{ww}.handshake", r, unknown_is_error=True)
+        hfsn = st.get("handshake-for-server-name")
+        if isinstance(hfsn, dict):
+            for sni, hv in hfsn.items():
+                if isinstance(hv, dict):
+                    check_keys(hv, SHADOW_TLS_HANDSHAKE_KEYS,
+                               f"{ww}.handshake-for-server-name.{sni}", r,
+                               unknown_is_error=True)
+        if isinstance(st.get("users"), list):
+            for j, u in enumerate(st["users"]):
+                if isinstance(u, dict):
+                    check_keys(u, SHADOW_TLS_USER_KEYS,
+                               f"{ww}.users[{j}]", r, unknown_is_error=True)
 
 
 def _check_xhttp_nested(d: dict, w: str, r: Report) -> None:
@@ -722,14 +882,17 @@ def _check_xhttp_nested(d: dict, w: str, r: Report) -> None:
         check_keys(d["reuse-settings"], XHTTP_REUSE_OPTS, f"{w}.reuse-settings", r)
     if isinstance(d.get("download-settings"), dict):
         ds = d["download-settings"]
-        # download-settings = 一整份 vless proxy 定义 + xhttp 自己的 path/host/headers
-        allowed = set(PROXY.get("vless", BASE_PROXY)) | {"path", "host", "headers",
-                                                         "reuse-settings"}
-        for k in ds:
-            if k not in allowed:
-                r.err(f"{w}.download-settings", f"未知字段 `{k}`")
+        # 逐键对照 adapter/outbound/vless.go:XHTTPDownloadSettings（20 个 tag）。
+        # ⚠ 这里**没有** mode / security / network：明文是 tls: false，
+        #   安全层用 reality-opts / shadow-tls-opts 等子块表达。
+        check_keys(ds, XHTTP_DOWNLOAD_SETTINGS_KEYS, f"{w}.download-settings", r,
+                   unknown_is_error=True)
+        if isinstance(ds.get("reuse-settings"), dict):
+            check_keys(ds["reuse-settings"], XHTTP_REUSE_OPTS,
+                       f"{w}.download-settings.reuse-settings", r)
         if "mode" in ds:
-            r.err(f"{w}.download-settings", "`mode` 只能写在 xhttp-opts 外层")
+            r.err(f"{w}.download-settings", "`mode` 只能写在 xhttp-opts 外层"
+                                            "（XHTTPDownloadSettings 没有该字段）")
         if "port" not in ds:
             r.warn(f"{w}.download-settings", "未指定 port，可能下载不下来")
 
@@ -775,6 +938,18 @@ def check_proxies(cfg, r: Report):
         # xhttp 嵌套结构单独校验
         if isinstance(p.get("xhttp-opts"), dict):
             _check_xhttp_nested(p["xhttp-opts"], f"{w}.xhttp-opts", r)
+        # proxy 侧的 mkcp/mekya 子块 —— 对应 adapter/outbound/vmess.go:91-128。
+        # 旧生成器在这两块里写过内核不存在的键 (mekya-opts.up/down), 直接 ERROR。
+        if isinstance(p.get("mkcp-opts"), dict):
+            check_keys(p["mkcp-opts"], MKCP_OPTS_KEYS, f"{w}.mkcp-opts", r,
+                       unknown_is_error=True)
+        if isinstance(p.get("mekya-opts"), dict):
+            ww = f"{w}.mekya-opts"
+            check_keys(p["mekya-opts"], MEKYA_OPTS_KEYS, ww, r,
+                       unknown_is_error=True)
+            if isinstance(p["mekya-opts"].get("kcp"), dict):
+                check_keys(p["mekya-opts"]["kcp"], MKCP_OPTS_KEYS, f"{ww}.kcp", r,
+                           unknown_is_error=True)
 
 
 def check_groups(cfg, r: Report):
