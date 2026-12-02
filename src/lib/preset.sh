@@ -89,10 +89,12 @@ M_PRESETS=(
   "ss|ss-video|② 视频党 (均衡)|无|video||无|默认档; 看视频 + 日常网页都够用|视频|"
   "ss|ss-dl|③ 下载党 (高吞吐)|无|download||无|大文件/长连接; 单连接多流并行|下载|"
 
-  # ---------- Snell (v1.19.32 listener 实测: v3/v4/v5 + http/tls obfs 全通) ----------
-  "snell|snell-v4|① v4 + UDP (推荐)|无|无||无|Snell v4; UDP 可用, 兼容性最好|默认|"
-  "snell|snell-v5|② v5 + UDP|无|无||无|Snell v5; 新版客户端优先|v5|"
-  "snell|snell-obfs|③ HTTP obfs 伪装|无|无||无|obfs=http; 流量看起来像普通 HTTP|obfs|"
+  # ---------- Snell ----------
+  "snell|snell-v6|① v6 default (最新, 抗探测最强)|无|无||无|需内核 >= v1.19.34; 完整流量整形; CPU/带宽开销最高|v6|"
+  "snell|snell-v6-unshaped|② v6 unshaped (低开销)|无|无||无|需内核 >= v1.19.34; 保留加密, 去掉整形层|v6-unshaped|"
+  "snell|snell-v4|③ v4 + UDP (稳定默认)|无|无||无|兼容性最好; v4 record 层; 可选 http/tls obfs|v4|"
+  "snell|snell-v5|④ v5 (等同 v4)|无|无||无|Mihomo 按 v4 兼容处理, 没有独立 v5 线协议|v5|"
+  "snell|snell-obfs|⑤ v4 + HTTP obfs|无|无||无|流量看起来像普通 HTTP|obfs|"
 
   # ---------- Mieru (transport 是协议参数, 不是传输层) ----------
   "mieru|mieru-tcp|① TCP (推荐)|TCP|low||无|mieru over TCP; 多路复用 LOW|TCP|"

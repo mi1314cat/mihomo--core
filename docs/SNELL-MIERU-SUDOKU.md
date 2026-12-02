@@ -21,11 +21,11 @@ Mihomo v1.19.32 已经提供三个协议的**服务端 listener 和客户端 pro
 | Mieru | `listener/inbound/mieru.go` | `adapter/outbound/mieru.go` | 原生可用 |
 | Sudoku | `listener/inbound/sudoku.go` | `adapter/outbound/sudoku.go` | 原生可用 |
 
-服务端真机 loopback 实测（v1.19.32 与 v1.19.34 各跑一遍）：
+服务端真机 loopback 实测（v1.19.32 跑 v1-v5；v1.19.34 跑 v1-v6）：
 
 | 协议 | TCP | UDP | IPv6 | 补充 |
 |---|---|---|---|---|
-| Snell | ✅ | ✅ | ✅ | v3/v4/v5、obfs http/tls、reuse 均通过 |
+| Snell | ✅ | ✅ | ✅ | v3/v4/v5/v6、obfs http/tls、reuse 均通过；v6 需内核 ≥ v1.19.34 |
 | Mieru | ✅ | ✅ | ✅ | TCP/UDP transport、端口区间、多路复用均通过 |
 | Sudoku | ✅ | ✅ | ✅ | UUID 共享密钥、ED25519 密钥对、HTTPMask stream/ws、custom-table(s)、multiplex 均通过 |
 
@@ -39,7 +39,7 @@ Mihomo v1.19.32 已经提供三个协议的**服务端 listener 和客户端 pro
 |---|---|
 | 独立创建 / 管理 | 添加节点 → 7) Snell / 8) Mieru / 9) Sudoku |
 | 节点管理 | 管理节点 → 同上编号；支持查看、修改监听端口、删除、重建客户端、导出订阅 |
-| 全协议一键 | 添加节点 → 12) 全协议一键生成；`ALL_GEN_IDS` 含 `snell mieru sudoku` |
+| 全协议一键 | 添加节点 → 12) 全协议一键生成；`ALL_GEN_IDS` 含 `snell snell-v6 mieru sudoku`，默认生成 v4 + v6 两个 Snell 节点 |
 | 单独批量 | `all.sh --only snell,mieru,sudoku` |
 | 分享 | 现有「生成分享链接」自动包含三协议产物 |
 
@@ -64,7 +64,8 @@ listeners:
     listen: "::"
     port: 25001
     psk: "<24 位随机串>"
-    version: 4          # 1-5；v3 起支持 UDP
+    version: 4          # 1-6；v3 起支持 UDP；v6 需内核 >= 1.19.34
+    # mode: default     # 仅 v6：default / unshaped / unsafe-raw
     udp: true
     # obfs 可选：
     # obfs-opts:
@@ -82,6 +83,7 @@ proxies:
     port: 25001
     psk: "<同一个 PSK>"
     version: 4          # ★ 必须写；客户端缺省是 v1，连 v4 服务端必失败
+    # mode: default     # 仅 v6；必须与服务端一致
     udp: true
     reuse: true         # 仅客户端字段；listener 没有这个键
     # obfs-opts 必须与服务端一致（mode/host）
@@ -93,7 +95,14 @@ proxies:
 - listener 的 `obfs-opts.host` 是死字段（源码保存但不读），host 由客户端使用；
   本项目仍写入是为了配置可读，客户端必须写同一值。
 - `reuse` 只存在于 proxy；listener 写了会被静默忽略。
-- v1.19.34 新增 Snell v6 与 `mode`，本项目**不使用**，避免 v1.19.32 部署不兼容。
+- v6 需要内核 >= v1.19.34；v1.19.32 只支持 v1-v5。
+- v6 的 `mode` 三档：
+  - `default`：完整 PSK 派生整形，抗探测最强，CPU/带宽开销最高
+  - `unshaped`：去掉整形层，保留加密，开销低、伪装较弱
+  - `unsafe-raw`：去掉加密，仅调试，禁止真实出网
+- v6 不支持 http/tls 简单混淆（用 PSK 派生整形替代）；shadow-tls/restls/jls 仍可配合。
+- v6 的 psk 长度必须 12-255 字节；本项目生成 24 位。
+- v5 在 Mihomo 中会按 v4 兼容处理，没有独立 v5 线协议。
 
 ### Mieru
 
@@ -237,12 +246,12 @@ curl -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code}\n' \
   https://www.gstatic.com/generate_204
 ```
 
-实测结果（2026-12-02，服务端 v1.19.32 ↔ 客户端 v1.19.32）：
+实测结果（2026-12-02，服务端 v1.19.34 ↔ 客户端 v1.19.34；v1.19.32 做过 v1-v5 回归）：
 
 | 测试 | 结果 |
 |---|---|
 | 独立入口创建三协议 | ✅ 三个端口均在监听 |
-| 服务端全协议脚本 | ✅ 完整批次 20 个 listener，三协议均成功；`--only snell,mieru,sudoku` 也成功 |
+| 服务端全协议脚本 | ✅ 完整批次 21 个 listener（含 Snell v4+v6），三协议均成功；`--only snell,snell-v6,mieru,sudoku` 也成功 |
 | 分享订阅内容 | ✅ 31 个节点，含 snell/mieru/sudoku |
 | 客户端面板导入订阅 | ✅ provider 31/31 加载；订阅记录写入 `subscriptions.json` |
 | TCP 真实连接 | ✅ 三协议均 HTTP 204 |
@@ -252,13 +261,19 @@ curl -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code}\n' \
 | 删除节点 | ✅ listener 被合并层移除、端口关闭、订阅重新生成后不含该节点 |
 | `mierus://` 导入 | ✅ 客户端内核加载 1 个 Mieru 节点并连通 |
 | YAML 单节点分享导入 | ✅ Snell / Sudoku 各加载 1 个节点并连通 |
+| Snell v6 default | ✅ TCP 200 / UDP 回包 / IPv6 TCP 200 + UDP 回包 |
+| Snell v6 unshaped | ✅ TCP 200 / UDP 回包 |
+| Snell v6 unsafe-raw | ✅ TCP 200 / UDP 回包；validate 会告警“不加密” |
+| 全协议 v4+v6 | ✅ v1.19.34 下同批生成 v4 和 v6 两个 Snell 节点，配置校验通过 |
+| 旧内核 v1.19.32 | ✅ 全协议自动跳过 v6；独立脚本选 v6 自动退回 v4 |
+| v6 非法组合 | ✅ psk < 12 字节、http/tls obfs 被 validate 拦截 |
 
 ## 6. 已知限制
 
 1. **网络层抖动**：测试期间客户端机到服务端机的新端口偶发 SYN 超时（同一端口重试
    即通，`ss`/`ufw` 均正常），属于链路偶发丢包，不是协议失败；验证时需重试。
-2. **Snell v6 未启用**：v1.19.34 才有，启用会让 v1.19.32 部署不兼容；本项目
-   只用 v3/v4/v5。
+2. **Snell v6 需要 v1.19.34+**：v1.19.32 不支持 v6，全协议脚本会按版本跳过 v6；
+   独立脚本选 v6 时如果内核过旧会自动退回 v4。
 3. **Mieru 端口区间**最多 20 个：防火墙逐端口放行，区间太大拖慢操作。
 4. **Sudoku ED25519 私钥**存放于 `conf/config.d/.sudoku-key-NN`（600），
    不参与合并、不进分享；丢失后无法从公钥反推，只能重建节点。
@@ -270,7 +285,7 @@ curl -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code}\n' \
 
 | 内核 | 三协议 listener/proxy | 备注 |
 |---|---|---|
-| v1.19.32 | ✅ 全部字段已实测 | 服务端生产与客户端实际版本 |
-| v1.19.34 | ✅ 同配置实测 | 新增 Snell v6 / Mieru tcp-idle-timeout，本项目未使用 |
+| v1.19.32 | ✅ v1-v5 | 不支持 Snell v6 |
+| v1.19.34 | ✅ v1-v6 | v6 + `mode`；`userkey` 尚未进入该发布版源码 |
 
-升级到 v1.19.34 对现有配置无破坏；本项目不依赖 v1.19.34 新字段。
+升级到 v1.19.34 对现有配置无破坏；v6 节点只在 >= v1.19.34 时生成。

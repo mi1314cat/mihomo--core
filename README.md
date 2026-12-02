@@ -88,7 +88,7 @@ bash /root/catmi/mihomo-client/src/client.sh   # 客户端
 | 方式 | 位置 | 说明 |
 |---|---|---|
 | 逐个添加 | 添加节点 → 选协议 | 走向导，可选推荐档或逐项配置 |
-| 一键全协议 | 添加节点 → 全协议一键生成 | 26 个档位（默认批次 17 个，含 Snell/Mieru/Sudoku），端口自动顺延 |
+| 一键全协议 | 添加节点 → 全协议一键生成 | 27 个档位（默认批次 18 个，含 Snell v4 + v6 / Mieru / Sudoku），端口自动顺延 |
 
 **推荐档**：每个协议进向导后第一问就是推荐配置，一路回车 = 该协议最稳的一档。
 
@@ -102,7 +102,9 @@ bash /root/catmi/mihomo-client/src/client.sh   # 客户端
 **Snell / Mieru / Sudoku** 走 Mihomo 原生 listener，不安装 snell-server / mita /
 sudoku 等外部守护进程：
 
-- Snell：v3/v4/v5、UDP、reuse、obfs http/tls，服务端 `psk` 与客户端一致
+- Snell：v3/v4/v5/v6、UDP、reuse、obfs http/tls；v6 新增流量整形
+  （mode default/unshaped/unsafe-raw，需内核 ≥ v1.19.34），全协议默认同时生成
+  一个 v4 节点和一个 v6 节点
 - Mieru：TCP/UDP、单端口或端口区间、users、multiplexing、handshake-mode
 - Sudoku：UUID 共享密钥或 ED25519 密钥对（服务端公钥 / 客户端私钥）、
   AEAD、padding、table-type、custom-table(s)、HTTPMask、multiplex
