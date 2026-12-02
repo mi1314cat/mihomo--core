@@ -70,7 +70,12 @@ _share_addr() {
 
     if [[ -n "${SRV_ENV:-}" && -f "${SRV_ENV:-}" ]]; then
         a=$(m_get_env "$SRV_ENV" PUBLIC_IP 2>/dev/null) || a=""
-        [[ -z "$a" ]] && a=$(m_get_env "$SRV_ENV" link_ip 2>/dev/null) || a=""
+        # ★ 不能写 `[[ -z "$a" ]] && a=$(...) || a=""`:
+        #   a 非空时第一段为假，`||` 分支会把刚拿到的地址**清空**，
+        #   于是所有分享链接都跳过 PUBLIC_IP，回落到接口探测（常是 IPv6）。
+        if [[ -z "$a" ]]; then
+            a=$(m_get_env "$SRV_ENV" link_ip 2>/dev/null) || a=""
+        fi
         [[ -n "$a" ]] && { printf "%s" "$a"; return; }
     fi
 

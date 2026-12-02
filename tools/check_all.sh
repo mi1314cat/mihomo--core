@@ -297,7 +297,8 @@ rows = re.findall(r'"([a-z0-9-]+\|[^"]*\|[^"]*)"', pre)
 SCRIPT = {"vless": "src/conf/VLESS.sh", "vmess": None,
           "trojan": "src/conf/Trojan.sh", "anytls": "src/conf/AnyTLS.sh",
           "hysteria2": "src/conf/hysteria2.sh", "tuic": "src/conf/TUIC.sh",
-          "ss": None, "snell": None}
+          "ss": None, "snell": "src/conf/Snell.sh",
+          "mieru": "src/conf/Mieru.sh", "sudoku": "src/conf/Sudoku.sh"}
 bad = []
 for r in rows:
     cols = r.split("|")

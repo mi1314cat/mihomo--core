@@ -425,14 +425,29 @@ fw_close_node_file() {
 # 从节点 yaml 里读出所有监听端口。
 # 只认 listeners 段下的 port:, 不碰别的字段 —— 节点配置里还有 users.uuid、
 # ws path 等, 误当端口会把防火墙搞乱。
+#
+# 支持 `port: 20001` 与 `port: "20001-20010"` 两种写法 (mieru listener 的
+# port 支持区间)。区间逐端口展开, 单次最多 200 个 —— 防止误写一个
+# 1-65535 把防火墙拖死。调用方本来就是一个端口一行, 语义不变。
 fw_ports_in_file() {
     local f="$1"
     [[ -f "$f" ]] || return 0
     awk '
         /^listeners:/ { inl = 1; next }
         /^[a-zA-Z]/  { inl = 0 }          # 出了顶层就退出 listeners 段
-        inl && /^[[:space:]]*-?[[:space:]]*port:[[:space:]]*[0-9]+/ {
-            if (match($0, /[0-9]+/)) print substr($0, RSTART, RLENGTH)
+        inl && /^[[:space:]]*-?[[:space:]]*port:/ {
+            line = $0
+            sub(/^[^:]*:[[:space:]]*/, "", line)
+            gsub(/["'\'']/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line ~ /^[0-9]+$/) { print line; next }
+            if (line ~ /^[0-9]+-[0-9]+$/) {
+                split(line, ab, "-")
+                lo = ab[1] + 0; hi = ab[2] + 0
+                if (hi < lo) { t = lo; lo = hi; hi = t }
+                if (hi - lo > 199) hi = lo + 199
+                for (p = lo; p <= hi; p++) print p
+            }
         }
     ' "$f"
 }

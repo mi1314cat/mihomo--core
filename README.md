@@ -9,7 +9,7 @@
 
 **服务端**
 
-- 六种协议建节点：VLESS + Reality、Trojan、Hysteria2、TUIC v5、AnyTLS、纯 VLESS
+- 九种协议建节点：VLESS + Reality、Trojan、Hysteria2、TUIC v5、AnyTLS、纯 VLESS、Snell、Mieru、Sudoku
 - 节点按 `<协议>-<编号>.yaml` 分文件存放，改动后自动合并进主配置
 - 每次改动走三道关：合并 → 严格字段校验 → `mihomo -t`，任一不过就整体回滚，不会带着坏配置重启
 - 生成分享链接：可设有效期与拉取次数，支持随时禁用或重置 Token
@@ -88,7 +88,7 @@ bash /root/catmi/mihomo-client/src/client.sh   # 客户端
 | 方式 | 位置 | 说明 |
 |---|---|---|
 | 逐个添加 | 添加节点 → 选协议 | 走向导，可选推荐档或逐项配置 |
-| 一键全协议 | 添加节点 → 全协议一键生成 | 22 个档位一次生成，端口自动顺延 |
+| 一键全协议 | 添加节点 → 全协议一键生成 | 26 个档位（默认批次 17 个，含 Snell/Mieru/Sudoku），端口自动顺延 |
 
 **推荐档**：每个协议进向导后第一问就是推荐配置，一路回车 = 该协议最稳的一档。
 
@@ -98,6 +98,17 @@ bash /root/catmi/mihomo-client/src/client.sh   # 客户端
 **REALITY 伪装域名**从 `One-click-script/domains.sh` 的域名池实时取，
 取回后用真实内核握手验证一次，通不过就换下一个。只有域名池取不到时才
 退回内置兜底名单（`REALITY_DESTS`，大厂域名）。
+
+**Snell / Mieru / Sudoku** 走 Mihomo 原生 listener，不安装 snell-server / mita /
+sudoku 等外部守护进程：
+
+- Snell：v3/v4/v5、UDP、reuse、obfs http/tls，服务端 `psk` 与客户端一致
+- Mieru：TCP/UDP、单端口或端口区间、users、multiplexing、handshake-mode
+- Sudoku：UUID 共享密钥或 ED25519 密钥对（服务端公钥 / 客户端私钥）、
+  AEAD、padding、table-type、custom-table(s)、HTTPMask、multiplex
+
+三个协议都进入：独立协议面板、节点管理、全协议一键生成、服务端分享订阅、
+客户端分享导入。字段与实测记录见 [`docs/SNELL-MIERU-SUDOKU.md`](docs/SNELL-MIERU-SUDOKU.md)。
 
 **端口区间统一为 20000–29999**，手工添加和全协议生成都落在这个区间，
 面板统计与实际监听一致。

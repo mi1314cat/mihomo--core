@@ -153,8 +153,8 @@ for x in l:
 # 让「运行中的协议端口」少报。
 PROTO_PORT_LO=20000
 PROTO_PORT_HI=29999
-PROTO_SCRIPTS=(Reality.sh VLESS.sh Trojan.sh hysteria2.sh TUIC.sh AnyTLS.sh)
-PROTO_LABELS=("Reality (VLESS+Reality)" "VLESS" "Trojan" "Hysteria2" "TUIC v5" "AnyTLS")
+PROTO_SCRIPTS=(Reality.sh VLESS.sh Trojan.sh hysteria2.sh TUIC.sh AnyTLS.sh Snell.sh Mieru.sh Sudoku.sh)
+PROTO_LABELS=("Reality (VLESS+Reality)" "VLESS" "Trojan" "Hysteria2" "TUIC v5" "AnyTLS" "Snell" "Mieru" "Sudoku")
 # 每项的**变体与限制**, 内联在菜单里。
 #
 # 节点菜单的说明写法:
@@ -177,30 +177,31 @@ PROTO_HINTS=(
     "QUIC (UDP) · 仅 TLS"
     "QUIC (UDP) · 仅 TLS, 不支持 Reality"
     "TCP · 仅 TLS"
+    "v3/v4/v5 · UDP · obfs http/tls"
+    "TCP/UDP · 端口或区间 · 多路复用"
+    "UUID 或 ED25519 · AEAD · HTTPMask"
 )
 
 # 内核支持、all.sh 也早就能生成, 但**没有独立协议脚本**的协议。
 #
 # 核实:
-#   * all.sh 的 ALL_GEN_IDS 有 21 种组合, 其中包含 vmess / ss / snell;
-#   * 但 add_node 的菜单只挂了 6 个脚本, 这三种**没有任何入口** ——
-#     能批量生成, 却不能单独添加一个。
-#   * 实测 mihomo 入站支持: vmess ✅ ss ✅ snell ✅
+#   * all.sh 的 ALL_GEN_IDS 有 26 种组合, 其中包含 vmess / ss;
+#   * Snell 已有独立脚本 (Snell.sh), 不再走批量入口;
+#   * 实测 mihomo 入站支持: vmess ✅ ss ✅ snell ✅ mieru ✅ sudoku ✅
 #                        shadowtls ❌ naive ❌ (内核只能做出站, 做不了服务端)
 #     —— 后两个是**内核限制**, 不是漏搬, 所以不在这里列。
 #
 # 做法: 直接复用 `all.sh --only <ids>`, **不新写协议脚本**。
 # 与 SB 的 batch.sh 一致 —— 编排层不重实现协议。
-BATCH_PROTO_LABELS=("VMess" "Shadowsocks" "Snell")
+BATCH_PROTO_LABELS=("VMess" "Shadowsocks")
 BATCH_PROTO_HINT=(
     "TCP+Reality / gRPC+Reality 两种一起生成 (WS 档走 CDN, 见全协议一键)"
     "无需证书, 兼容性最好"
-    "无需证书, 轻量"
 )
 # ⚠ 这里的 id 必须与 all.sh 的 ALL_GEN_IDS 对得上 —— id 不存在时
 #   check_only_tokens 整批中止, 表现为该协议一个节点都建不出来。
 # tools/check_all.sh 有关卡盯着这份列表。
-BATCH_PROTO_ONLY=("vmess-reality,vmess-grpc" "ss" "snell")
+BATCH_PROTO_ONLY=("vmess-reality,vmess-grpc" "ss")
 
 # 协议脚本跑完后的收口: 为本次新增的节点文件放行防火墙端口。
 #
@@ -208,12 +209,16 @@ BATCH_PROTO_ONLY=("vmess-reality,vmess-grpc" "ss" "snell")
 # 把别的协议的端口也过一遍, 出问题时分不清是哪一步动的。
 fw_after_node_change() {
     declare -F fw_open_node_file >/dev/null 2>&1 || return 0
-    local nf first
+    local nf p
     for nf in "$SRV_CONFIGD"/*.yaml; do
         [[ -f "$nf" ]] || continue
-        first=$(fw_ports_in_file "$nf" | awk 'NR==1')
-        fw_is_registered "$first" && continue
-        fw_open_node_file "$nf"
+        # 逐个端口判重 —— 原来只看 `awk 'NR==1'` 的第一个端口, 端口区间
+        # (mieru 支持 start-end) 或一个片段多 listener 时, 后面的端口会被漏放行。
+        while read -r p; do
+            [[ "$p" =~ ^[0-9]+$ ]] || continue
+            fw_is_registered "$p" && continue
+            fw_open_port "$p" >/dev/null 2>&1 || true
+        done < <(fw_ports_in_file "$nf")
     done
 }
 
@@ -416,6 +421,9 @@ manage_node() {
     BASE_DIR="$SRV_ROOT" MIHOMO_BIN="$SRV_BIN" SELF_DIR="$HERE/conf" bash "$script"
     fw_after_node_change
     declare -F m_publish_addrs >/dev/null 2>&1 && m_publish_addrs
+    # 管理菜单里改了端口/删了节点，也要刷新已发出的分享内容 ——
+    # 原来只有「添加节点」后刷新，删除/改端口后链接里仍是旧端口/旧节点。
+    _share_refresh_after_change
 }
 
 # 清空全部节点 (保留服务、证书、out/)
@@ -1169,7 +1177,7 @@ export_all_nodes() {
     # ★ 发布前闸门: 链接里的 host:port 必须与**当前在跑**的 listener 自洽。
     #
     # 为什么: out/<proto>_share-NN.txt 是派生文件 —— 节点删掉重建 (端口变了)
-    # 时它不会跟着变, 于是"链接还在、端口早没了"。RN 真机实测 12 条里 10 条
+    # 时它不会跟着变, 于是"链接还在、端口早没了"。生产机实测 12 条里 10 条
     # 是这种死链 (50877/21168/23512/… 全表无监听), 而导出/发送一律"成功",
     # 没有任何一处提示。**发一条连不上的链接比不发更糟**: 用户以为已经分享好了。
     #
@@ -1191,7 +1199,7 @@ export_all_nodes() {
     #   all.sh 写 <mproto>_<proto>_share-NN.txt。原来只 glob 第一套, 于是
     #   批量生成的节点**一条链接都导不出来**, 而面板照打"已导出"。
     local proto f n=0
-    for proto in reality vless vmess trojan hysteria2 tuicv5 anytls ss snell; do
+    for proto in reality vless vmess trojan hysteria2 tuicv5 anytls snell mieru sudoku ss; do
         links=$(ls "$dir"/${proto}_share-*.txt "$dir"/${proto}_*_share-*.txt 2>/dev/null | sort -u)
         [[ -n "$links" ]] || continue
         local wrote_header=0
