@@ -176,7 +176,8 @@ LISTENER = {
         "password", "cipher", "udp", "mux-option", "shadow-tls", "res-tls",
         "jls-config", "kcp-tun", "simple-obfs"},
     "snell": BASE_LISTENER | {
-        "psk", "version", "udp", "obfs-opts", "shadow-tls", "res-tls", "jls-config"},
+        "psk", "version", "udp", "mode", "obfs-opts", "shadow-tls", "res-tls",
+        "jls-config"},
     # mieru listener —— listener/inbound/mieru.go:27-33
     #   transport 是必填 (缺了 mihomo -t 报 "has unset fields: transport")
     #   users 是 map (用户名 -> 密码), 不是 list
@@ -271,7 +272,9 @@ PROXY = {
         "password", "sni", "shadow-tls-opts", "restls-opts", "jls-opts",
         "client-metadata", "idle-session-check-interval", "idle-session-timeout",
         "min-idle-session", "disable-reuse", "client-fingerprint"},
-    "snell": BASE_PROXY | {"psk", "version", "reuse", "obfs-opts", "client-fingerprint"},
+    "snell": BASE_PROXY | {
+        "psk", "version", "udp", "reuse", "mode", "obfs-opts",
+        "client-fingerprint"},
     "socks5": BASE_PROXY | TLS_PROXY | {"username", "password"},
     "http": BASE_PROXY | TLS_PROXY | {"username", "password", "sni", "headers"},
     "wireguard": BASE_PROXY,
@@ -323,12 +326,13 @@ PROXY_TYPES = set(PROXY)
 # -------------------------------------------------------------
 # Snell / Mieru / Sudoku 枚举 (逐项对照 v1.19.32 源码)
 # -------------------------------------------------------------
-SNELL_VERSIONS = {1, 2, 3, 4, 5}
+SNELL_VERSIONS = {1, 2, 3, 4, 5, 6}
 MIERU_TRANSPORTS = {"TCP", "UDP"}
 MIERU_MULTIPLEXING = {"MULTIPLEXING_OFF", "MULTIPLEXING_LOW",
                       "MULTIPLEXING_MIDDLE", "MULTIPLEXING_HIGH",
                       "MULTIPLEXING_DEFAULT"}
 MIERU_HANDSHAKE = {"HANDSHAKE_STANDARD", "HANDSHAKE_NO_WAIT"}
+SNELL_V6_MODES = {"", "default", "unshaped", "unsafe-raw"}
 SUDOKU_AEAD = {"chacha20-poly1305", "aes-128-gcm", "none"}
 SUDOKU_TABLE_TYPES = {"prefer_ascii", "prefer_entropy", "ascii", "entropy",
                       "up_ascii_down_entropy", "up_entropy_down_ascii"}
@@ -593,6 +597,7 @@ def _check_snell_common(d: dict, w: str, r: Report, listener: bool) -> None:
     """Snell 字段检查 —— listener/inbound/snell.go 与 adapter/outbound/snell.go。"""
     if not str(d.get("psk") or "").strip():
         r.err(w, "snell 缺少 psk（内核启动会硬失败）")
+    v = 0
     ver = d.get("version")
     if ver is not None:
         try:
@@ -601,9 +606,21 @@ def _check_snell_common(d: dict, w: str, r: Report, listener: bool) -> None:
             r.err(w, f"snell.version=`{ver}` 不是整数")
             v = 0
         if v and v not in SNELL_VERSIONS:
-            r.err(w, f"snell.version={v} 无效；可用 1-5（推荐 4）")
+            r.err(w, f"snell.version={v} 无效；可用 1-6（推荐 4；v6 需内核 >= v1.19.34）")
         if d.get("udp") and v and v < 3:
-            r.warn(w, f"snell v{v} 不支持 UDP —— udp: true 会被忽略，建议 v3/v4/v5")
+            r.warn(w, f"snell v{v} 不支持 UDP —— udp: true 会被忽略，建议 v3/v4/v5/v6")
+        if v == 6:
+            psk = str(d.get("psk") or "").encode()
+            if not 12 <= len(psk) <= 255:
+                r.err(w, f"snell v6 的 psk 长度必须 12-255 字节（当前 {len(psk)}）")
+    mode = str(d.get("mode") or "").strip()
+    if mode and v != 6:
+        r.err(w, f"snell.mode 仅 v6 支持（当前 version={v or '未写'}）")
+    if v == 6:
+        if mode not in SNELL_V6_MODES:
+            r.err(w, f"snell v6 mode=`{mode}` 无效；可用 default / unshaped / unsafe-raw")
+        if mode == "unsafe-raw":
+            r.warn(w, "snell v6 unsafe-raw 去掉了加密，仅用于调试，不要用于真实出网")
     obfs = d.get("obfs-opts")
     if obfs is not None:
         if not isinstance(obfs, dict):
@@ -619,6 +636,8 @@ def _check_snell_common(d: dict, w: str, r: Report, listener: bool) -> None:
                          + ("" if listener else " / shadow-tls / restls / jls"))
             if mode and not str(obfs.get("host") or "").strip():
                 r.warn(w, "snell obfs 开了但 host 为空 —— 客户端 Host 对不上会连不上")
+            if v == 6 and mode in ("http", "tls"):
+                r.err(w, "snell v6 不支持 http/tls obfs（v6 用 PSK 派生整形替代）")
     if listener and "reuse" in d:
         r.warn(w, "reuse 只在 snell 客户端 (proxy) 生效，listener 上写了也不会读")
 

@@ -4,9 +4,10 @@
 #
 # 服务端用 mihomo 原生 snell listener，**不装 snell-server**。
 # 依据（v1.19.32 源码 + 真机 loopback 实测）：
-#   listener/inbound/snell.go  —— psk / version / udp / obfs-opts
-#   adapter/outbound/snell.go  —— psk / version / udp / reuse / obfs-opts
-#   实测：v3 / v4 / v5、obfs http / tls、reuse、UDP、IPv6 全部可用。
+#   listener/inbound/snell.go  —— psk / version / udp / mode / obfs-opts
+#   adapter/outbound/snell.go  —— psk / version / udp / reuse / mode / obfs-opts
+#   实测：v3 / v4 / v5、obfs http / tls、reuse、UDP、IPv6 全部可用；
+#   v6 (mode default/unshaped/unsafe-raw) 需要内核 >= v1.19.34。
 #
 # 端口/片段/产物/分享全部沿用项目现有约定：
 #   conf/config.d/snell-NN.yaml      服务端 listener
@@ -70,7 +71,7 @@ gen_psk() {
 add_config() {
     print_title "新增 Snell 配置（独立版）"
 
-    local index port ver udp reuse obfs_mode obfs_host listen_addr
+    local index port ver udp reuse obfs_mode obfs_host listen_addr v6mode
     local preset_id=""
 
     preset_ask snell "Snell 推荐配置"
@@ -82,9 +83,12 @@ add_config() {
     port=$(safe_read_port "$(random_port)") || { print_error "未指定端口, 已取消"; return 1; }
     [[ -n "$port" ]] || { print_error "端口为空, 已取消"; return 1; }
 
+    v6mode=""
     case "$preset_id" in
-        snell-v5)   ver=5 ;;
-        *)          ver=4 ;;
+        snell-v6)           ver=6; v6mode="default" ;;
+        snell-v6-unshaped)  ver=6; v6mode="unshaped" ;;
+        snell-v5)           ver=5 ;;
+        *)                  ver=4 ;;
     esac
     case "$preset_id" in
         snell-obfs) obfs_mode="http"; obfs_host="www.bing.com" ;;
@@ -93,16 +97,48 @@ add_config() {
 
     if [[ -z "$preset_id" ]]; then
         echo "  Snell 版本:" >&2
-        echo "    1) v4 (推荐; UDP, 兼容性最好)" >&2
-        echo "    2) v5 (新版客户端)" >&2
-        echo "    3) v3 (仅 TCP, 老客户端)" >&2
-        printf "  选择 (默认1): " >&2
+        echo "    1) v6 default (最新; 完整流量整形, 抗主动探测最强; 需内核 >= v1.19.34)" >&2
+        echo "       └ 代价: CPU/带宽开销最高; 不支持 http/tls 简单混淆" >&2
+        echo "    2) v4 (稳定默认; v4 record 层; UDP + reuse + 可选 http/tls obfs)" >&2
+        echo "       └ 兼容性最好, 现有部署/旧客户端都能用" >&2
+        echo "    3) v6 unshaped (v6 低开销; 保留加密, 去掉整形层; 伪装弱于 default)" >&2
+        echo "    4) v5 (Mihomo 按 v4 兼容处理, 没有独立 v5 线协议; 仅保留兼容)" >&2
+        echo "    5) v3 (仅 UDP 能力加入, 不使用 v4 record 层; 老内核/老客户端)" >&2
+        printf "  选择 (默认2=v4): " >&2
         local c=""; read -r c || c=""
         case "$(clean_input "$c")" in
-            2) ver=5 ;;
-            3) ver=3 ;;
+            1) ver=6; v6mode="" ;;          # 进入 mode 子菜单
+            3) ver=6; v6mode="unshaped" ;;
+            4) ver=5 ;;
+            5) ver=3 ;;
             *) ver=4 ;;
         esac
+    fi
+
+    if (( ver == 6 )) && ! m_kernel_at_least 1.19.34; then
+        local kv; kv=$(core_current_version "$MIHOMO_BIN" 2>/dev/null)
+        print_error "当前内核 ${kv:-未知} 不支持 Snell v6 (需要 >= v1.19.34), 已退回 v4"
+        ver=4; v6mode=""
+    fi
+
+    if (( ver == 6 )) && [[ -z "$v6mode" ]]; then
+        echo "  v6 mode (必须与服务端一致):" >&2
+        echo "    1) default  (推荐; 完整 PSK 派生整形 + 分帧调度; 抗探测最强, 开销最高)" >&2
+        echo "    2) unshaped (去掉整形层; 开销更低, 伪装更弱)" >&2
+        echo "    3) unsafe-raw (连加密也去掉; 仅调试, 禁止用于真实出网)" >&2
+        printf "  选择 (默认1): " >&2
+        local vm=""; read -r vm || vm=""
+        case "$(clean_input "$vm")" in
+            2) v6mode="unshaped" ;;
+            3) v6mode="unsafe-raw" ;;
+            *) v6mode="default" ;;
+        esac
+    fi
+    if (( ver == 6 )); then
+        v6mode="${v6mode:-default}"
+        obfs_mode=""; obfs_host=""
+        print_info "v6 用 PSK 派生整形替代 simple-obfs, 不支持 http/tls; 已关闭 obfs"
+        [[ "$v6mode" == "unsafe-raw" ]] && print_warn "unsafe-raw 不加密, 仅用于调试"
     fi
 
     udp=true
@@ -115,7 +151,7 @@ add_config() {
         case "$(clean_input "${a:-y}")" in n|N|no|NO) udp=false ;; esac
     fi
 
-    if [[ -z "$preset_id" ]]; then
+    if [[ -z "$preset_id" ]] && (( ver != 6 )); then
         echo "  obfs 混淆:" >&2
         echo "    1) 不开 (推荐)" >&2
         echo "    2) http (像普通 HTTP 请求)" >&2
@@ -145,7 +181,12 @@ add_config() {
     local share_file="$OUT_DIR/${PROTO}_share-$index.txt"
     local psk; psk=$(gen_psk)
     local server_ip; server_ip=$(m_server_ip)
-    local node_tag; node_tag="$(m_node_tag Snell "$index" plain)${M_PRESET_TAG_SUFFIX:-}"
+    local node_tag
+    if (( ver == 6 )); then
+        node_tag="$(m_node_tag Snell "$index" plain v6)${M_PRESET_TAG_SUFFIX:-}"
+    else
+        node_tag="$(m_node_tag Snell "$index" plain)${M_PRESET_TAG_SUFFIX:-}"
+    fi
 
     {
         echo "# reuse: $reuse"
@@ -156,6 +197,7 @@ add_config() {
         echo "    port: $port"
         echo "    psk: \"$psk\""
         echo "    version: $ver"
+        [[ "$ver" == 6 ]] && echo "    mode: $v6mode"
         echo "    udp: $udp"
         if [[ -n "$obfs_mode" ]]; then
             echo "    obfs-opts:"
@@ -172,6 +214,7 @@ add_config() {
         echo "    port: $port"
         echo "    psk: \"$psk\""
         echo "    version: $ver"
+        [[ "$ver" == 6 ]] && echo "    mode: $v6mode"
         echo "    udp: $udp"
         echo "    reuse: $reuse"
         if [[ -n "$obfs_mode" ]]; then
@@ -191,7 +234,7 @@ add_config() {
     print_ok "Snell 配置生成成功"
     echo "编号: $index" >&2
     echo "端口: $port" >&2
-    echo "版本: v$ver | UDP: $udp | reuse: $reuse" >&2
+    echo "版本: v$ver${v6mode:+ (mode: $v6mode)} | UDP: $udp | reuse: $reuse" >&2
     [[ -n "$obfs_mode" ]] && echo "obfs: $obfs_mode (host: $obfs_host)" >&2
     echo "PSK: $psk" >&2
     echo "客户端配置: $out_file" >&2
@@ -219,10 +262,11 @@ d = yaml.safe_load(open(f, encoding="utf-8")) or {}
 if not isinstance(d, dict): d = {}
 l = (d.get("listeners") or [{}])[0]
 obfs = l.get("obfs-opts") or {}
-print("  %-10s 端口:%-6s v%s  UDP:%-5s obfs:%-5s psk:%s" % (
+print("  %-10s 端口:%-6s v%s  UDP:%-5s mode:%-10s obfs:%-5s psk:%s" % (
     f.rsplit("/", 1)[-1].replace(".yaml", ""),
     l.get("port", "?"), l.get("version", 4),
     str(l.get("udp", False)).lower(),
+    (l.get("mode") or "-"),
     (obfs.get("mode") or "off"), l.get("psk", "")))
 PY
         found=1
@@ -271,6 +315,8 @@ p = {
     "udp": bool(l.get("udp", False)),
     "reuse": __import__("os").environ.get("SNELL_REUSE", "true") == "true",
 }
+if l.get("mode"):
+    p["mode"] = l["mode"]
 if l.get("obfs-opts"):
     p["obfs-opts"] = l["obfs-opts"]
 with open(out, "w", encoding="utf-8") as fh:
