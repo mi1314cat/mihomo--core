@@ -603,7 +603,7 @@ record() {  # record <协议> <端口> <状态> <说明>
 
 # vmess-mkcp / vmess-mekya 列出但**默认不生成** (要 ALL_MKCP=1)。
 # 放在这里是为了让 `--only vmess-mkcp` 能被点名单独生成, 而不必先改默认集。
-ALL_GEN_IDS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-cdn hysteria2 tuicv5 anytls ss snell"
+ALL_GEN_IDS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-cdn hysteria2 tuicv5 anytls ss snell mieru sudoku"
 
 # --only 的 token 必须能对上真实标识符。原来的 want() 对不匹配的 token 静默
 # 返回 false, 于是 `--only tuic` (真名 tuicv5) 会安静地什么都不生成,
@@ -1742,16 +1742,20 @@ EOF
 }
 
 g_snell() {
+    # v1.19.32 实测: v3/v4/v5 + obfs http/tls + UDP + reuse 全部可用。
+    # 批量走最稳的一档: v4 + UDP + 无 obfs; PSK 用 UUID 去掉连字符。
+    local psk="${UUID//-/}"
 NODE_TAG="$(m_node_tag Snell "$1" plain)"
     cat > "$3" <<EOF
 # 由 all.sh 一键生成
 listeners:
   - name: $NODE_TAG
     type: snell
-    listen: "0.0.0.0"
+    listen: "::"
     port: $2
-    psk: $UUID
-    version: "3"
+    psk: "$psk"
+    version: 4
+    udp: true
 EOF
 NODE_TAG="$(m_node_tag Snell "$1" plain)"
     cat > "$4" <<EOF
@@ -1760,8 +1764,84 @@ proxies:
     type: snell
     server: $PUBLIC_IP
     port: $2
-    psk: $UUID
-    version: "3"
+    psk: "$psk"
+    version: 4
+    udp: true
+    reuse: true
+EOF
+}
+
+g_mieru() {
+    # 服务端 listener 与客户端必须用同一组 username/password/transport。
+    local user="mieru_$1" pass="${UUID//-/}"
+NODE_TAG="$(m_node_tag Mieru "$1" plain)"
+    cat > "$3" <<EOF
+# 由 all.sh 一键生成
+listeners:
+  - name: $NODE_TAG
+    type: mieru
+    listen: "::"
+    port: $2
+    transport: TCP
+    users:
+      $user: "$pass"
+EOF
+NODE_TAG="$(m_node_tag Mieru "$1" plain)"
+    cat > "$4" <<EOF
+proxies:
+  - name: $NODE_TAG
+    type: mieru
+    server: $PUBLIC_IP
+    port: $2
+    transport: TCP
+    username: "$user"
+    password: "$pass"
+    udp: true
+    multiplexing: MULTIPLEXING_LOW
+    handshake-mode: HANDSHAKE_STANDARD
+EOF
+}
+
+g_sudoku() {
+    # UUID 共享密钥模式: server/key == client/key（不是 ED25519 模式）。
+    # chacha20-poly1305 / padding 10-30 / prefer_ascii / HTTPMask legacy /
+    # pure-downlink true —— 两侧逐字段一致。
+    local key="$UUID"
+NODE_TAG="$(m_node_tag Sudoku "$1" plain)"
+    cat > "$3" <<EOF
+# 由 all.sh 一键生成
+listeners:
+  - name: $NODE_TAG
+    type: sudoku
+    listen: "::"
+    port: $2
+    key: "$key"
+    aead-method: chacha20-poly1305
+    padding-min: 10
+    padding-max: 30
+    table-type: prefer_ascii
+    handshake-timeout: 5
+    enable-pure-downlink: true
+    httpmask:
+      disable: false
+      mode: legacy
+EOF
+NODE_TAG="$(m_node_tag Sudoku "$1" plain)"
+    cat > "$4" <<EOF
+proxies:
+  - name: $NODE_TAG
+    type: sudoku
+    server: $PUBLIC_IP
+    port: $2
+    key: "$key"
+    aead-method: chacha20-poly1305
+    padding-min: 10
+    padding-max: 30
+    table-type: prefer_ascii
+    enable-pure-downlink: true
+    httpmask:
+      disable: false
+      mode: legacy
 EOF
 }
 
@@ -2234,8 +2314,9 @@ fi
 
 printf '\n'
 #                        proto           标签                 reality tls  管理协议  生成器
-# vmess / ss / snell 仍没有对应的单协议面板, 只能在这里生成、也删不掉 ——
+# vmess / ss 仍没有对应的单协议面板, 只能在这里生成、也删不掉 ——
 # 想删请用「面板 5) 更新配置」或直接删 conf/config.d 下的文件。
+# (Snell / Mieru / Sudoku 已有独立脚本, 既能在这里批量生成, 也能单独管理。)
 # REALITY 组: 一律 tcp/grpc/xhttp, **绝不排 ws** (实测 REALITY+ws 全 0/5, 见 K-1)
 # (这条注释原来写的是 "tcp/grpc/h2" —— trojan-h2 生成器删除时漏改, 已订正。
 #  本组现在只有 tcp / grpc / xhttp 三种传输, 没有任何 h2。)
@@ -2334,15 +2415,20 @@ fi
 gen hysteria2      "Hysteria2"      0 1 hysteria2 g_hysteria2
 gen tuicv5         "TUIC v5"        0 1 tuicv5    g_tuicv5
 gen anytls         "AnyTLS"         0 1 anytls    g_anytls
-# Shadowsocks / Snell 不进默认档位 —— 两个都是**无加密**。
+# Snell / Mieru / Sudoku —— 本轮新增, 全部走 mihomo 原生 listener。
 #
-# 已经有 REALITY 和 TLS 的时候, 明文协议没有任何存在理由: 它不会比加密的更
-# 难被封 (一样是已知协议的已知特征), 却把所有流量暴露在链路上。
-# Snell 还有一层问题: 协议本身早已停止维护。
-# 需要时显式开启: ALL_PLAIN=1 bash src/conf/all.sh
+# 和 Shadowsocks 不同, 这三个是用户明确要求纳入「全协议」的协议:
+#   * Snell v4 + UDP (mihomo 原生; 不装 snell-server)
+#   * Mieru TCP (mihomo 原生; 不装 mita)
+#   * Sudoku UUID 共享密钥 + AEAD + HTTPMask legacy (mihomo 原生)
+# 都不需要证书, 所以不参与 --no-tls 跳过逻辑。
+gen snell          "Snell"          0 0 snell     g_snell
+gen mieru          "Mieru"          0 0 mieru     g_mieru
+gen sudoku         "Sudoku"         0 0 sudoku    g_sudoku
+# Shadowsocks 仍是**无加密**且已有更好替代, 继续留在显式开关后面。
+# 需要时: ALL_PLAIN=1 bash src/conf/all.sh
 if [[ "${ALL_PLAIN:-0}" == "1" ]]; then
     gen ss             "Shadowsocks"    0 0 ss        g_shadowsocks
-    gen snell          "Snell"          0 0 snell     g_snell
 fi
 
 # ---------- 汇总 ----------
