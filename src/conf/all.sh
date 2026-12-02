@@ -19,6 +19,7 @@
 #   bash all.sh --self-sign        # 没有真证书时生成自签, 让 TLS 协议也全量产出
 #   bash all.sh --only reality,trojan,hysteria2
 #   bash all.sh --fp firefox       # 换 client-fingerprint (默认 chrome)
+#   bash all.sh --dest www.amd.com # 钉死 Reality dest (默认每次从域名池现取+实测)
 #   bash all.sh --dry-run          # 只看会生成什么, 不落盘
 #
 # 环境变量 (批量一律走显式环境变量, 绝不读应答串 —— 交互提问 + 应答串重放
@@ -30,6 +31,9 @@
 #   XHTTP_PAD=std|strong|max                                   (默认 std)
 #   VMESS_PAD=0|1              VMess 客户端 global-padding 等 (默认 1)
 #   ALL_PORT_BASE=20000        端口扫描起点
+#   ALL_REALITY_DEST=<域名>    钉死 Reality dest (等价于 --dest); 不设则每次
+#                              从维护中的域名池 (domains.sh) 现取 + 实测
+#   ALL_XHTTP_SPLIT=1          追加一个 "XHTTP 上下行分离" 节点 (双 listener)
 # =============================================================
 set -uo pipefail
 
@@ -67,6 +71,8 @@ FORCE="${FORCE:-0}"
 # self = 没有真证书就生成自签证书, 让需要 TLS 的协议也全量产出。
 # 非交互场景用 ALL_CERT_MODE=real|self|none 指定, 与其它公共参数一致。
 CERT_MODE="${CERT_MODE:-${ALL_CERT_MODE:-auto}}"
+# Reality dest 的显式钉死值 (空 = 每次从域名池现取 + 实测)
+ALL_REALITY_DEST="${ALL_REALITY_DEST:-}"
 
 while (( $# )); do
     case "$1" in
@@ -79,12 +85,14 @@ while (( $# )); do
         --fp=*)    CLIENT_FP="${1#*=}" ;;
         --only)    ONLY="${2:-}"; shift ;;
         --only=*)  ONLY="${1#*=}" ;;
+        --dest)    ALL_REALITY_DEST="${2:-}"; shift ;;
+        --dest=*)  ALL_REALITY_DEST="${1#*=}" ;;
         -h|--help)
-            sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^#\s\?//'
+            sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^#\s\?//'
             exit 0 ;;
         *)
             print_error "未知参数: $1"
-            print_error "可用: --dry-run | --no-tls | --self-sign | --quick | --force | --only <ids> | --fp <name>"
+            print_error "可用: --dry-run | --no-tls | --self-sign | --quick | --force | --only <ids> | --fp <name> | --dest <域名>"
             exit 2 ;;
     esac
     shift
@@ -603,7 +611,7 @@ record() {  # record <协议> <端口> <状态> <说明>
 
 # vmess-mkcp / vmess-mekya 列出但**默认不生成** (要 ALL_MKCP=1)。
 # 放在这里是为了让 `--only vmess-mkcp` 能被点名单独生成, 而不必先改默认集。
-ALL_GEN_IDS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-cdn hysteria2 tuicv5 anytls ss snell mieru sudoku"
+ALL_GEN_IDS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-split xhttp-cdn hysteria2 tuicv5 anytls ss snell mieru sudoku"
 
 # --only 的 token 必须能对上真实标识符。原来的 want() 对不匹配的 token 静默
 # 返回 false, 于是 `--only tuic` (真名 tuicv5) 会安静地什么都不生成,
@@ -1210,8 +1218,9 @@ EOF
 # mekya-opts), 项目一直没有生成入口 —— 补上是纯增量。
 #
 # ⚠ 定位要说清楚, 别当主力档推荐:
-#   * mkcp 是 mKCP 的改良, 自带伪装与抗重传, 但把 UDP 跑在 TCP 之上,
-#     抗封锁能力弱于 REALITY, 且**不能过 Cloudflare**。
+#   * mkcp 是 mKCP 的改良, 自带伪装与抗重传, 但内核里它绑的是 **UDP**
+#     包套接字 (listener/sing_vmess/server.go:249-253), 抗封锁能力弱于
+#     REALITY, 且**不能过 Cloudflare**。
 #   * mekya 更弱一档, 主要只在特定客户端生态里有意义。
 #   日常主力仍然是 REALITY / xHTTP / gRPC。
 #
@@ -1221,7 +1230,7 @@ g_vmess_mkcp() {
     local mtu="${VMESS_KCP_MTU:-1350}" tti="${VMESS_KCP_TTI:-50}"
     local up="${VMESS_KCP_UP:-50}" down="${VMESS_KCP_DOWN:-200}"
     cat > "$3" <<EOF
-# 由 all.sh 一键生成 · VMess + mKCP (mKCP 跑在 TCP 之上, 自带抗重传/伪装)
+# 由 all.sh 一键生成 · VMess + mKCP (mKCP 走 UDP, 自带抗重传/伪装)
 listeners:
   - name: $NODE_TAG
     type: vmess
@@ -1231,13 +1240,22 @@ listeners:
       - uuid: $UUID
         alterId: 0
     mkcp-config:
+      # ★ enable: true **必须写**: 内核只在 MKCPConfig.Enable 为真时
+      #   绑 UDP + mKCP (listener/inbound/mkcp.go:6 ->
+      #   listener/sing_vmess/server.go:247-263), 否则那就是一个普通 TCP
+      #   listener; 而客户端写的是 network: mkcp —— 两端永远说不上话。
+      enable: true
       mtu: $mtu
       tti: $tti
       uplink-capacity: $up
       downlink-capacity: $down
       congestion: false
-      read-buffer-size: 2
-      write-buffer-size: 2
+      # 键名是 read-buffer / write-buffer (listener/inbound/mkcp.go:12-13),
+      # 旧写法 read-buffer-size / write-buffer-size 会被静默丢弃;
+      # 值是**字节** (docs/config.yaml:2273-2274), 内核默认 2 MiB ——
+      # 原来写的「2」字面上就是 2 字节。
+      read-buffer: 2097152
+      write-buffer: 2097152
     certificate: $CRT
     private-key: $KEY
 EOF
@@ -1280,8 +1298,22 @@ listeners:
       - uuid: $UUID
         alterId: 0
     mekya-config:
-      up: "$up Mbps"
-      down: "$down Mbps"
+      # ★ 同 mkcp: 不写 enable 就等于普通 TCP listener
+      #   (listener/inbound/mekya.go:6 -> listener/sing_vmess/server.go:277-282)。
+      enable: true
+    # mekya-config 上**没有** up/down —— 内核里 mekya 两侧都没有带宽字段
+    # (listener/inbound/mekya.go:5-17 / adapter/outbound/vmess.go:117-128),
+    # 旧写法 up/down 被静默丢弃, "上下行声明"从来没生效过。
+    # VMess 上唯一真实存在的带宽声明是 mux-option.brutal
+    # (listener/inbound/mux.go:10-14 -> listener/sing/sing.go:84-90):
+    #   brutal.up   -> SendBPS    = 服务端**发出** (即客户端下载)
+    #   brutal.down -> ReceiveBPS = 服务端**收到** (即客户端上传)
+    # 方向与客户端 up(上传)/down(下载) 相反, 所以这里两个值要对调。
+    mux-option:
+      brutal:
+        enabled: true
+        up: "$down Mbps"
+        down: "$up Mbps"
     certificate: $CRT
     private-key: $KEY
 EOF
@@ -1301,9 +1333,15 @@ proxies:
     udp: true
     servername: $SNI
     client-fingerprint: $CLIENT_FP
-    mekya-opts:
-      up: "$up Mbps"
-      down: "$down Mbps"
+    # mekya-opts 里没有 up/down (adapter/outbound/vmess.go:117-128)。
+    # 带宽声明走客户端 smux.brutal-opts (adapter/outbound/singmux.go:32-39),
+    # 必须与服务端 mux-option.brutal 成对出现, 否则只是客户端自说自话。
+    smux:
+      enabled: true
+      brutal-opts:
+        enabled: true
+        up: "$up Mbps"
+        down: "$down Mbps"
 EOF
 }
 
@@ -1490,7 +1528,12 @@ EOF
 }
 
 g_vless_ws_tls() {
-    local path="/wss$1"
+    # 旧实现是 `path="/wss$1"` —— 6 字符且由序号推得 (/wss01、/wss02…),
+    # 既低于项目自己的下限 M_MIN_WS_PATH_LEN=8 (src/lib/env.sh:206-221),
+    # 又是可枚举的。生产 vless-01 因此带着 ws-path: /wss01。
+    # 与同文件的 CDN/XHTTP 档位保持一致: m_gen_path 随机 + m_check_ws_path 卡长度。
+    local path
+    path=$(m_check_ws_path "$(m_gen_path wss)") || return 1
 NODE_TAG="$(m_node_tag VLESS "$1" tls WS)"
     cat > "$3" <<EOF
 # 由 all.sh 一键生成
@@ -1586,6 +1629,105 @@ proxies:
       mode: $XHTTP_MODE
       path: $path
 ${XHTTP_PAD_FIELDS}
+EOF
+}
+
+# =============================================================
+# VLESS + XHTTP + TLS · 上下行分离 (uplink / downlink 双端口)
+#
+# 服务端**没有** download-settings: listener 的 XHTTPConfig 只有
+# listener/inbound/vless.go:38-59 那 21 个键, 全内核 grep download-settings
+# 只命中 adapter/outbound/vless.go:118 (客户端)。所以"上下行分离"在 Mihomo
+# 服务端只能做成**两个入口**, 再由客户端 download-settings 把下行指到第二个。
+#
+# ★ 两个入口必须是**同一个 listener 的两个端口**, 不能写成两个 listener 条目。
+#   用 v1.19.34 实测三种形态 (真实内核 + 本地目标, 逐一 curl 取 body):
+#     A) 单 listener 单端口 (无 download-settings)                → PASS
+#     B) 两个 listener 条目 (上行 39101 / 下行 39102)
+#        + 客户端 download-settings → 39102                       → 超时, 0 字节
+#     C) **一个** listener, port: "39121,39122" (两个 socket)
+#        + 客户端 download-settings → 39122                       → PASS
+#     D) C 的下行端口改指一个没人监听的端口 (对照组)                → 连接被拒
+#   原因: 下行 GET 必须落在**同一个 requestHandler** 上
+#   (transport/xhttp/server.go:98-110 的 sessions map; upsertSession :141-166)。
+#   两个 listener 条目 = 两个 handler = 两张 sessions 表, 下行 GET 只会在
+#   第二张表里新建一个空 session, 上行数据永远读不到 -> 死连接。
+#   而 listener 的 port 是**字符串**, 由 common/utils/ranges.go:13-26 解析,
+#   支持 "A,B" / "A-B"; listener/inbound/base.go:50-63 会把每个端口都展开,
+#   listener/sing_vless/server.go:270-284 对每个 addr 都 httpServer.Serve(l),
+#   共用同一个 handler —— 这才是内核里唯一真正能工作的分离形态。
+#   (新增端口同时改了 src/lib/fw.sh:426-441, 让防火墙把 "A,B" 里的两个端口
+#    都放行; 否则下行端口在外面根本连不上。)
+#
+# 客户端 download-settings 的字段见 adapter/outbound/vless.go:130-153
+# (XHTTPDownloadSettings): server/port/tls/servername/path —— **没有**
+# mode / security / network; 安全层用 reality-opts / shadow-tls-opts 子块。
+# 本档位是直连 TLS, 所以下行靠 tls: true + servername 表达。
+#
+# 限制: 两个端口共用同一份 TLS 证书 —— 这是"分端口", 不是"分安全层"。
+#   要让下行走 CDN/另一种 TLS 终止, 需要 REALITY fallback 或反代, 不在本档位。
+# =============================================================
+g_vless_xhttp_split() {
+    if [[ "$XHTTP_MODE" == "stream-one" ]]; then
+        print_error "上下行分离不支持 XHTTP_MODE=stream-one: 内核硬报"
+        print_error "  xhttp mode \"stream-one\" cannot be used with download-settings (adapter/outbound/vless.go:721-723)"
+        return 1
+    fi
+    local path dl_port
+    path=$(m_check_ws_path "$(m_gen_path xhsp)") || return 1
+    # 第二个端口: 走同一个端口分配器, 记进已用表, 不会和别的节点撞。
+    dl_port=$(next_port) || { print_error "下行端口分配失败"; return 1; }
+    render_xhttp_pad
+NODE_TAG="$(m_node_tag VLESS "$1" tls XHTTP-SPLIT)"
+    cat > "$3" <<EOF
+# 由 all.sh 一键生成 · VLESS + XHTTP + TLS · 上下行分离 (双端口)
+# 上行端口: $2
+# 下行端口: $dl_port
+# ★ 一个 listener, 两个端口 —— 下行 GET 必须和上行共用同一个 sessions 表。
+#   写成两个 listener 条目会让下行落到另一张表: 连接不报错, 但永远 0 字节。
+listeners:
+  - name: $NODE_TAG
+    type: vless
+    listen: "0.0.0.0"
+    port: "$2,$dl_port"
+    users:
+      - uuid: $UUID
+    xhttp-config:
+      mode: $XHTTP_MODE
+      path: $path
+${XHTTP_PAD_FIELDS}
+    certificate: $CRT
+    private-key: $KEY
+EOF
+NODE_TAG="$(m_node_tag VLESS "$1" tls XHTTP-SPLIT)"
+    cat > "$4" <<EOF
+# 由 all.sh 一键生成 · VLESS + XHTTP + TLS 客户端 (上下行分离)
+# 上行 -> $XHTTP_DIRECT_HOST:$2 / 下行 -> $XHTTP_DIRECT_HOST:$dl_port
+proxies:
+  - name: $NODE_TAG
+    type: vless
+    server: $XHTTP_DIRECT_HOST
+    port: $2
+    uuid: $UUID
+    network: xhttp
+    tls: true
+    udp: true
+    skip-cert-verify: $CERT_SKIP_VERIFY
+    servername: $SNI
+    client-fingerprint: $CLIENT_FP
+    xhttp-opts:
+      mode: $XHTTP_MODE
+      path: $path
+${XHTTP_PAD_FIELDS}
+      # 下行 (GET) 改走第二个端口。path 必须与上行一致 —— 服务端两个
+      # socket 共用一个 handler, 只认这一个 path。
+      # ⚠ download-settings 是**客户端**字段; 服务端 listener 上不能出现它。
+      download-settings:
+        server: $XHTTP_DIRECT_HOST
+        port: $dl_port
+        tls: true
+        servername: $SNI
+        path: $path
 EOF
 }
 
@@ -1863,16 +2005,67 @@ printf "  ${DIM}其余沿用各协议默认值; 端口冲突或生成失败会�
 check_only_tokens || exit 1
 ensure_env
 ensure_reality
-# 不再把输出丢进 /dev/null: 那样一旦 m_pick_dest 真的问起来 (dest 空/非法时),
-# 提示被吞掉而 read 仍然阻塞 —— 脚本看着像卡死, 随手一按就改掉了 dest_server。
-# 已配置时 m_pick_dest 只打印一行"沿用 install_info.env", 不会吵。
-m_pick_dest "${dest_server:-}" || true
-# 兜底值取**实测可用**的域名。老代码这里写的是 www.bing.com, 而实测它在
-# REALITY 下必然 authentication failed (普通 TLS 却是通的) —— 也就是说,
-# 不手动选 dest 的用户 100% 拿到一个连不上、却显示成功的 REALITY 节点。
-[[ -n "${dest_server:-}" ]] || dest_server="www.microsoft.com"
 
-# 批量生成前对 dest 做一次防呆。批量的特点是"一次生成一堆", 一旦 dest 是坏的,
+# ---------- Reality dest: 和单协议路径同一套 "现取 + 实测" ----------
+#
+# 旧批量路径只有一句 `m_pick_dest "${dest_server:-}"`, 而 m_pick_dest 对
+# 任何**合法**的已有值都直接沿用 —— 也就是说 install_info.env 里的 dest
+# 一旦写下, 之后每次批量都原样复用、**再也不验证**。生产上 5 个 listener
+# 共用 dest=www.microsoft.com 就是这么来的 (单协议 Reality.sh:306-322 反而
+# 每次从域名池现取 + 实测, 两条路径行为不一致)。
+#
+# 现在的顺序:
+#   ① --dest <域名> / ALL_REALITY_DEST=<域名>  → 显式钉死, 不换池 (以显式参数为准)
+#   ② 域名池 (domains.sh) 现取 + m_reality_dest_probe 实测, 最多 3 次
+#   ③ 池/实测都不可用 → 沿用旧值(告警), 连旧值都没有才退回本地名单首项
+#
+# 注意: 这里**不新增任何硬编码域名列表**, 池仍是维护中的 domains.sh,
+#       兜底列表是 env.sh 里原有的 REALITY_DESTS。
+resolve_batch_dest() {
+    local cur="${dest_server:-}" pin="${ALL_REALITY_DEST:-}" d try
+
+    if [[ -n "$pin" ]]; then
+        # SNI 必须小写; 用户手打 www.AMD.com 时别把大写写进 reality-config。
+        pin=$(printf '%s' "$pin" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        if [[ ! "$pin" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9.-]*[a-z0-9])?)+$ ]]; then
+            print_error "--dest / ALL_REALITY_DEST 不是合法域名: 「$pin」"
+            return 1
+        fi
+        dest_server="$pin"
+        print_info "Reality dest 已钉死: $dest_server (--dest / ALL_REALITY_DEST, 不再换池)"
+        if m_reality_dest_known_bad "$dest_server"; then
+            print_warn "「$dest_server」在实测坏名单里, REALITY 可能握手失败 —— 钉死是你自己的选择, 继续"
+        fi
+        return 0
+    fi
+
+    for try in 1 2 3; do
+        d=$(m_auto_website 2>/dev/null) || break
+        [[ -n "$d" ]] || break
+        # 必须实测握手: REALITY 失败时客户端只报 authentication failed,
+        # 服务端一条日志都没有, 光看域名是看不出来的。
+        if [[ "${M_REALITY_SKIP_PROBE:-0}" == "1" ]] || m_reality_dest_probe "$d"; then
+            dest_server="$d"
+            print_info "Reality dest 取自域名池: $dest_server ${DIM}(实测握手通过)${RESET:-}"
+            [[ "$dest_server" == "$cur" ]] || m_set_env "$SRV_ENV" dest_server "$dest_server"
+            return 0
+        fi
+        print_warn "域名池里的「$d」实测 REALITY 握手失败, 换一个 (第 $try/3 次)"
+    done
+
+    if [[ -n "$cur" ]]; then
+        dest_server="$cur"
+        print_warn "域名池/实测不可用, 本次沿用 install_info.env 里的 dest_server=「$cur」"
+        print_warn "  若它已过期, 用 --dest <域名> 钉一个 (或 ALL_REALITY_DEST=<域名>)"
+        return 0
+    fi
+    dest_server="${REALITY_DESTS[0]}"
+    print_warn "域名池不可用且没有历史值, 退回本地名单首项: $dest_server"
+    return 0
+}
+resolve_batch_dest || exit 1
+
+# 批量生成前对 dest 再做一次防呆。批量的特点是"一次生成一堆", 一旦 dest 是坏的,
 # 同批所有 REALITY 变体 (本脚本有 8 个) 会**整批**失败, 而且失败得很安静。
 # M_REALITY_SKIP_PROBE=1 可跳过 (给确定 dest 可用的自动化场景省 5 秒)。
 m_reality_dest_check "${dest_server:-}" 2>/dev/null || true
@@ -2359,6 +2552,17 @@ fi
 gen trojan-tls     "Trojan+TLS"            0 1 trojan    g_trojan_tls
 gen vless-ws       "VLESS+WS+TLS"          0 1 vless     g_vless_ws_tls
 gen xhttp-tls      "VLESS+XHTTP+TLS"       0 1 vless     g_vless_xhttp_tls
+# 上下行分离档位: 一个 listener 两个端口 + 客户端 download-settings。
+# **默认不开** —— 多占一个端口, 且下行端口要单独放行/对外, 属于明确需求
+# 才开的档位。需要时: ALL_XHTTP_SPLIT=1 bash src/conf/all.sh
+#
+# 为什么不是一个 listener 就够: 见 g_vless_xhttp_split 上方注释 ——
+# 服务端没有 download-settings, 分离只能靠"两个 socket + 客户端指路",
+# 而两个 socket 必须挂在同一个 listener 上 (共用 sessions 表), 否则下行
+# 永远 0 字节。这条是实测结论, 不是猜测。
+if [[ "${ALL_XHTTP_SPLIT:-0}" == "1" || ",${ONLY:-}," == *",xhttp-split,"* ]]; then
+    gen xhttp-split "VLESS+XHTTP 分离(双端口)" 0 1 vless     g_vless_xhttp_split
+fi
 gen xhttp-cdn      "VLESS+XHTTP+CDN"       0 2 vless     g_vless_xhttp_cdn
 
 # ---- CDN 档位 (3 协议 × 3 传输 = 9 个) ----

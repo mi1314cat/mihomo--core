@@ -115,23 +115,29 @@ def parse_link(line: str):
 
 
 def _expand_port(port) -> list[int]:
-    """port 可能是 int、数字字符串或 mieru 的 "start-end" 区间。"""
+    """port -> [int,...]。支持 int / "A,B" / "A-B"（内核 ranges.go），最多 200 个。"""
     if isinstance(port, bool):
         return []
     if isinstance(port, int):
         return [port] if 0 < port <= 65535 else []
-    if isinstance(port, str):
-        s = port.strip().strip('"').strip("'")
-        if re.fullmatch(r"\d+", s):
-            p = int(s)
-            return [p] if 0 < p <= 65535 else []
-        m = re.fullmatch(r"(\d+)-(\d+)", s)
-        if m:
-            lo, hi = int(m.group(1)), int(m.group(2))
-            if hi < lo:
-                lo, hi = hi, lo
-            return list(range(lo, min(hi, lo + 199) + 1))
-    return []
+    if not isinstance(port, str):
+        return []
+    out: list[int] = []
+    for part in re.split(r"[,/]", port.strip().strip('"').strip("'")):
+        part = part.strip()
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            continue
+        lo = int(m.group(1))
+        hi = int(m.group(2) or lo)
+        if hi < lo:
+            lo, hi = hi, lo
+        for p in range(lo, min(hi, lo + 199) + 1):
+            if 0 < p <= 65535 and p not in out:
+                out.append(p)
+        if len(out) >= 200:
+            break
+    return out
 
 
 def load_listeners(conf_dir: str):
@@ -153,17 +159,24 @@ def load_listeners(conf_dir: str):
         for it in (d.get("listeners") or []):
             if not isinstance(it, dict):
                 continue
+            info = {"name": str(it.get("name") or ""),
+                    "type": str(it.get("type") or "").lower(),
+                    "listen": str(it.get("listen") or "").strip(),
+                    "creds": _frag_creds(it),
+                    "frag": os.path.basename(p)}
+            # listener.port 支持 int / "A,B" / "A-B"（内核 ranges.go）。
+            # 每个端口都登记，否则 XHTTP 上下行分离与 Mieru 区间会被判死链。
             for port in _expand_port(it.get("port")):
-                info = {"name": str(it.get("name") or ""),
-                        "type": str(it.get("type") or "").lower(),
-                        "listen": str(it.get("listen") or "").strip(),
-                        "creds": _frag_creds(it),
-                        "frag": os.path.basename(p)}
                 if info["listen"].lower() in LOOPBACK:
                     loop[port] = info
                 else:
                     live[port] = info
     return live, loop
+
+
+def _ports_of(v) -> list[int]:
+    """兼容旧调用名：与 _expand_port 同一套解析。"""
+    return _expand_port(v)
 
 
 def load_bindings(path: str):
