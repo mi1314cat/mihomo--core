@@ -1734,6 +1734,18 @@ m_kernel_supports() {
     ! m_kernel_unsupported_types "$root" | grep -qxF "$t"
 }
 
+# 内核版本下限判断 (>=)。用于只在某个版本之后才存在的字段/协议版本,
+# 例如 Snell v6 需要 v1.19.34+。类型探测 (m_kernel_supports) 只看
+# "认不认这个 type", 不看版本 —— 两者必须分开。
+m_kernel_at_least() { # <x.y.z> [内核路径]
+    local want="${1#v}" bin="${2:-${MIHOMO_BIN:-$(_m_kernel_root)/mihomo}}" cur
+    cur=$(core_current_version "$bin" 2>/dev/null) || return 1
+    cur="${cur#v}"
+    [[ "$cur" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ "$cur" == "$want" ]] && return 0
+    core_ver_gt "$cur" "$want"
+}
+
 # ---------- 客户端产物: 改了设置要能落到已有文件上 ----------
 #
 # 原来这两个设置只写状态文件, 并注明"只影响之后新生成的节点"。于是想换一套
