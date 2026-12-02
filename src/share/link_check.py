@@ -5,7 +5,7 @@
 --------------
 `out/<proto>_share-NN.txt` 是**派生文件**: 节点创建那一刻写下 host:port,
 之后节点被删掉重建 (端口变了), 产物不会跟着变 —— 而没有任何机制发现这件事。
-RN 真机实测 (2026-10-10): 12 条链接里 **10 条**指向无人监听的端口
+生产机实测 (2026-10-10): 12 条链接里 **10 条**指向无人监听的端口
 (50877 / 21168 / 23512 / 22737 / 42099 / 56676 / 38899 / 23451 …),
 `ss -tulnH` 全表都查不到; 而真实监听是 25669-25684 / 28725 / 22812。
 
@@ -53,7 +53,7 @@ SHARE_RE = re.compile(r"^(?P<stem>.+)_share-(?P<num>\d+)\.txt$")
 #
 # ★ body 用 `.+` 而不是 `\S+`: 显示名 (fragment) 里**带空格** —— 旗帜与名字
 #   之间就有一个 ("#🇺🇸 mAnyTLS01-TLS"), 用 \S+ 会把**每一条真实链接**都判成
-#   "格式坏了" (实测: RN 12/12 全判坏)。host:port 的切分在 _split_hostport
+#   "格式坏了" (实测: 生产机 12/12 全判坏)。host:port 的切分在 _split_hostport
 #   里做 (先切 ? 和 #), 与空格无关。
 URI_RE = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://(?P<body>.+)$")
 
@@ -68,6 +68,7 @@ SCHEME_TYPES = {
     "trojan": {"trojan"},
     "ss": {"ss", "shadowsocks"},
     "snell": {"snell"},
+    "mierus": {"mieru"},
     "vmess": {"vmess"},
 }
 LOOPBACK = {"127.0.0.1", "::1", "localhost", "127.0.0.2"}
@@ -113,6 +114,32 @@ def parse_link(line: str):
             "name": name, "userinfo": userinfo, "line": line}
 
 
+def _expand_port(port) -> list[int]:
+    """port -> [int,...]。支持 int / "A,B" / "A-B"（内核 ranges.go），最多 200 个。"""
+    if isinstance(port, bool):
+        return []
+    if isinstance(port, int):
+        return [port] if 0 < port <= 65535 else []
+    if not isinstance(port, str):
+        return []
+    out: list[int] = []
+    for part in re.split(r"[,/]", port.strip().strip('"').strip("'")):
+        part = part.strip()
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            continue
+        lo = int(m.group(1))
+        hi = int(m.group(2) or lo)
+        if hi < lo:
+            lo, hi = hi, lo
+        for p in range(lo, min(hi, lo + 199) + 1):
+            if 0 < p <= 65535 and p not in out:
+                out.append(p)
+        if len(out) >= 200:
+            break
+    return out
+
+
 def load_listeners(conf_dir: str):
     """读 conf/config.d/*.yaml 的 listeners → (live_ports, loopback_ports)。
 
@@ -137,12 +164,9 @@ def load_listeners(conf_dir: str):
                     "listen": str(it.get("listen") or "").strip(),
                     "creds": _frag_creds(it),
                     "frag": os.path.basename(p)}
-            # listener 的 port 是**字符串**, 内核按 common/utils/ranges.go
-            # 解析, 支持 "31000,31001" / "31000-31001"。all.sh 的
-            # XHTTP 上下行分离档位就写成 "A,B" (一个 listener 两个 socket)。
-            # 旧实现只认 int, 于是这种节点的**上行端口**会被当成"没有活
-            # listener", 分享链接一律被判 stale —— 所以这里把每个端口都登记。
-            for port in _ports_of(it.get("port")):
+            # listener.port 支持 int / "A,B" / "A-B"（内核 ranges.go）。
+            # 每个端口都登记，否则 XHTTP 上下行分离与 Mieru 区间会被判死链。
+            for port in _expand_port(it.get("port")):
                 if info["listen"].lower() in LOOPBACK:
                     loop[port] = info
                 else:
@@ -151,22 +175,8 @@ def load_listeners(conf_dir: str):
 
 
 def _ports_of(v) -> list[int]:
-    """listener.port -> [int,...]。int 原样; "A,B"/"A-B" 展开 (最多 64 个)。"""
-    if isinstance(v, int):
-        return [v]
-    if not isinstance(v, str):
-        return []
-    out: list[int] = []
-    for part in re.split(r"[,/]", v.strip()):
-        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
-        if not m:
-            continue
-        a = int(m.group(1))
-        b = int(m.group(2) or a)
-        out.extend(range(a, b + 1))
-        if len(out) > 64:
-            break
-    return out
+    """兼容旧调用名：与 _expand_port 同一套解析。"""
+    return _expand_port(v)
 
 
 def load_bindings(path: str):
@@ -247,9 +257,27 @@ def link_cred(link: dict) -> str:
         return ""
     if link.get("scheme") in ("tuic",):
         return body.split(":", 1)[0]
-    if link.get("scheme") in ("ss", "ssr", "snell", "vmess"):
+    if link.get("scheme") in ("ss", "ssr", "snell", "mierus", "vmess"):
         return ""                       # 形态不同 (base64/vmess-json), 不硬猜
     return body
+
+
+def _yaml_share_proxies(lines: list[str]):
+    """分享文件是不是 `proxies:` YAML（snell/sudoku 没有可导入的 URI scheme）。
+
+    返回 proxies 列表；不是 YAML 产物返回 None。Mieru 的 `mierus://` 与
+    其它协议的 URI 仍走原来的 parse_link 分支。
+    """
+    if not any(re.match(r"^\s*proxies:\s*$", ln) for ln in lines):
+        return None
+    try:
+        d = yaml.safe_load("\n".join(lines)) or {}
+    except Exception:                                        # noqa: BLE001
+        return []
+    if not isinstance(d, dict):
+        return []
+    ps = d.get("proxies")
+    return ps if isinstance(ps, list) else []
 
 
 def check(out_dir: str, conf_dir: str, bindings_path: str = "",
@@ -282,6 +310,55 @@ def check(out_dir: str, conf_dir: str, bindings_path: str = "",
             with open(f, encoding="utf-8") as fh:
                 lines = [x for x in fh.read().splitlines() if x.strip()]
         except OSError:
+            continue
+        # ---- YAML 型分享产物 (snell / sudoku) ----
+        # 这两个协议在 mihomo 的 URI 转换器里没有 scheme，单节点分享只能用
+        # 可直接导入的 `proxies:` YAML。判据与 URI 相同：server:port 必须
+        # 对上一个当前在跑的 listener，且类型一致。
+        ys = _yaml_share_proxies(lines)
+        if ys is not None:
+            if not ys:
+                rows.append({"file": base, "stem": stem, "num": num,
+                             "scheme": "yaml", "verdict": "STALE",
+                             "reason": "YAML 分享产物解析失败或 proxies 为空"})
+                continue
+            for p in ys:
+                if not isinstance(p, dict):
+                    rows.append({"file": base, "stem": stem, "num": num,
+                                 "scheme": "yaml", "verdict": "STALE",
+                                 "reason": "proxies 条目不是 map"})
+                    continue
+                nm = str(p.get("name") or "")
+                typ = str(p.get("type") or "").lower()
+                srv = str(p.get("server") or "")
+                pv = p.get("port")
+                if pv in (None, "") and p.get("port-range"):
+                    pv = str(p.get("port-range")).split("-", 1)[0]
+                ports = _expand_port(pv)
+                entry = {"file": base, "stem": stem, "num": num,
+                         "scheme": typ or "yaml", "host": srv,
+                         "port": ports[0] if ports else "", "name": nm,
+                         "cred": "", "verdict": "OK", "reason": ""}
+                if not nm or not typ or not srv or not ports:
+                    entry.update(verdict="STALE",
+                                 reason="YAML 分享产物缺 name/type/server/port")
+                    rows.append(entry)
+                    continue
+                hit = next((q for q in ports if q in live), None)
+                loop_hit = next((q for q in ports if q in loop), None)
+                if hit:
+                    ltype = live[hit]["type"]
+                    if ltype != typ:
+                        entry.update(verdict="STALE", reason=(
+                            f"端口 {hit} 是 {ltype} 节点的 "
+                            f"({live[hit]['name']}), 不是 {typ}"))
+                elif loop_hit:
+                    entry.update(verdict="STALE", reason=(
+                        f"端口 {loop_hit} 只绑回环 ({loop[loop_hit]['listen']})"))
+                else:
+                    entry.update(verdict="STALE", reason=(
+                        f"端口 {ports[0]} 无人监听 (节点已删/换端口, 分享是陈旧的)"))
+                rows.append(entry)
             continue
         for line in lines:
             link = parse_link(line)
