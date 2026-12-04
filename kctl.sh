@@ -104,6 +104,13 @@ if [[ ! -d "$CLIENT_ROOT" && -f "$ROOT/src/client.sh" ]]; then
   CLIENT_ROOT="$ROOT"
 fi
 
+# 客户端各目录的默认值（与 src/client.sh 的约定保持一致）
+: "${CLI_CONF:=$CLIENT_ROOT/conf}"
+: "${CLI_PROVIDERS:=$CLI_CONF/providers}"
+: "${CLI_NODES:=$CLIENT_ROOT/nodes}"
+: "${CLI_SUBS:=$CLIENT_ROOT/subscriptions.json}"
+: "${CLI_BIN:=$CLIENT_ROOT/mihomo}"
+
 # 定位 client.sh
 CLIENT_SH=""
 for c in "$CLIENT_ROOT/src/client.sh" "$CLIENT_ROOT/client.sh" "$ROOT/src/client.sh" "$ROOT/client.sh" "$_script_dir/src/client.sh" "$_script_dir/client.sh"; do
@@ -166,7 +173,10 @@ PY
 cmd_capabilities() {
   local role; role="$(detect_role)"
   local has_client="false" has_server="false"
-  [[ -n "$CLIENT_SH" ]] && has_client="true"
+  # 只有当**客户端配置目录真实存在**时才算具备客户端能力。
+  # 只看"仓库里有 client.sh"会把未安装的环境误报为可用，
+  # 调用方据此走 CLI 会直接失败。
+  if [[ -n "${CLIENT_SH:-}" && -d "${CLI_CONF:-}" ]]; then has_client="true"; fi
   [[ -d "$CONFIGD_DIR" || -f "$ROOT/src/server.sh" ]] && has_server="true"
   ROLE="$role"
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" <<'PY'
@@ -182,6 +192,9 @@ print(json.dumps({
     "capabilities":       {"supported": True, "since": 1},
     "client.list":        {"supported": b(hc), "since": 1 if b(hc) else None,
                            "reason": None if b(hc) else "未安装客户端组件"},
+    # isolated 暂不声明：设计上 provider 文件是按前缀隔离的，但实际验证中
+    # `client.sh sub` 返回成功却未落盘 provider 文件（假成功），
+    # 在该问题查清之前，声明 isolated 会让调用方误以为可以安全多来源导入。
     "client.import":      {"supported": b(hc), "since": 1 if b(hc) else None,
                            "modes": ["url", "file"] if b(hc) else [],
                            "reason": None if b(hc) else "未安装客户端组件"},
