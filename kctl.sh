@@ -192,10 +192,12 @@ print(json.dumps({
     "capabilities":       {"supported": True, "since": 1},
     "client.list":        {"supported": b(hc), "since": 1 if b(hc) else None,
                            "reason": None if b(hc) else "未安装客户端组件"},
-    # isolated 暂不声明：设计上 provider 文件是按前缀隔离的，但实际验证中
-    # `client.sh sub` 返回成功却未落盘 provider 文件（假成功），
-    # 在该问题查清之前，声明 isolated 会让调用方误以为可以安全多来源导入。
+    # isolated：每次导入落成独立 provider 文件（providers/<prefix>.yaml）
+    # + 独立台账记录，多来源按前缀天然隔离。已在真实客户端目录副本上验证：
+    # 两个来源各生成一个 provider、删除其一不影响另一个、配置校验通过。
     "client.import":      {"supported": b(hc), "since": 1 if b(hc) else None,
+                           "isolated": True if b(hc) else False,
+                           "isolation": "per-provider-file" if b(hc) else None,
                            "modes": ["url", "file"] if b(hc) else [],
                            "reason": None if b(hc) else "未安装客户端组件"},
     "client.remove":      {"supported": b(hc), "since": 1 if b(hc) else None,
@@ -457,21 +459,35 @@ cmd_client_remove() {
   # shellcheck source=/dev/null
   source "$CLIENT_SH"
 
-  local rec prefix
-  rec="$(subs_get "$sid" 2>/dev/null || true)"
-  prefix="$sid"
-  if [[ -n "$rec" ]]; then
-    local p
-    p="$(python3 -c 'import json,sys
+  # 解析来源：--source-id 允许是 prefix / id / name 三者之一。
+  # 三者不是一回事：provider 文件名由导入时的 prefix 决定，
+  # 而调用方通常只知道它自己传的 source-id。若只按 prefix 精确匹配，
+  # 传入不匹配的值时会静默什么都不删（实测踩过）。
+  local rec="" prefix="$sid" matched=""
+  matched="$(python3 - "$CLI_SUBS" "$sid" <<'PY'
+import json, sys
+path, want = sys.argv[1], sys.argv[2]
 try:
-    d=json.loads(sys.argv[1]); print(d.get("prefix") or "")
+    d = json.load(open(path, encoding="utf-8"))
 except Exception:
-    print("")' "$rec")"
-    [[ -n "$p" ]] && prefix="$p"
+    d = {}
+subs = d.get("subscriptions") or d.get("subs") or []
+for s in subs:
+    if want in (s.get("prefix"), s.get("id"), s.get("name")):
+        print(json.dumps({"prefix": s.get("prefix") or "", "id": s.get("id") or "",
+                          "name": s.get("name") or ""}, ensure_ascii=False))
+        break
+PY
+)"
+  if [[ -n "$matched" ]]; then
+    rec="$matched"
+    prefix="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("prefix") or "")' "$matched")"
+    [[ -n "$prefix" ]] || prefix="$sid"
   fi
 
   # 幂等：不存在
-  if [[ -z "$rec" && ! -f "$CLI_PROVIDERS/$prefix.yaml" && ! -f "$CLI_NODES/$prefix.txt" ]]; then
+  if [[ -z "$rec" && ! -f "$CLI_PROVIDERS/$prefix.yaml" && ! -f "$CLI_PROVIDERS/$sid.yaml" \
+        && ! -f "$CLI_NODES/$prefix.txt" ]]; then
     emit "$(python3 - "$sid" <<'PY'
 import json, sys
 print(json.dumps({"source_id": sys.argv[1], "removed": False, "reason": "source not found (idempotent)"}))
@@ -481,7 +497,7 @@ PY
   fi
 
   # 删除 provider 文件与该前缀的节点记录
-  rm -f "$CLI_PROVIDERS/$prefix.yaml" 2>/dev/null || true
+  rm -f "$CLI_PROVIDERS/$prefix.yaml" "$CLI_PROVIDERS/$sid.yaml" 2>/dev/null || true
   rm -f "$CLI_NODES/$prefix.txt" "$CLI_NODES/$prefix.meta" 2>/dev/null || true
   rm -f "$CLI_NODES/$prefix"* 2>/dev/null || true
   # 复用 subs_del
