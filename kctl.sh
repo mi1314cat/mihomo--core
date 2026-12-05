@@ -17,6 +17,12 @@
 #   kctl.sh server nodes       [--json]
 #   kctl.sh service status|start|stop|restart [--json]
 #
+# --json 语义（V-35 修：此前这里解析了 flag 却**什么都不做**，属空操作）：
+#   不加 --json  → 给人读的摘要（stdout 每行 key: value，复杂结构原样 JSON）
+#   加了 --json  → 给机器读的单行 JSON（schema 见 cmd_capabilities）
+#   **要解析 JSON 的调用方必须显式传 --json。** 两种模式退出码完全一致，
+#   只判退出码的调用方无需改动。
+#
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
 
 set -u
@@ -36,6 +42,13 @@ set -- ${_args[@]+"${_args[@]}"}
 # ------------------------------------------------------------------ 输出
 _json_fail() {  # $1=code $2=message $3=data(json 或 null) $4=exit
   local code="$1" msg="$2" data="${3:-null}" rc="${4:-1}"
+  # 非 --json 模式：错误走 stderr 的人话，stdout 保持空（避免调用方
+  # 把半截 JSON 当成正常结果）。退出码两种模式一致。
+  if [[ "$JSON" != "1" ]]; then
+    printf 'ERROR[%s] %s\n' "$code" "$msg" >&2
+    if [[ -n "$data" && "$data" != "null" ]]; then printf 'detail: %s\n' "$data" >&2; fi
+    exit "$rc"
+  fi
   python3 - "$code" "$msg" "$data" "$PROJECT" "$SCHEMA" "${VER:-unknown}" "${ROLE:-unknown}" <<'PY'
 import json, sys
 code, msg, data, project, schema, ver, role = sys.argv[1:8]
@@ -66,8 +79,35 @@ sys.stdout.write(json.dumps({
 PY
 }
 
+# 人读摘要（默认模式）。
+# 只把同一份 JSON 摊平成 key: value —— 不另写一套格式化逻辑，避免
+# "JSON 说得对、人话说得不对"这种第二个真源。
+_human_ok() {  # $1=json-string $2=message
+  python3 - "$1" "${2:-}" <<'PY'
+import json, sys
+raw, msg = sys.argv[1], sys.argv[2]
+try:
+    d = json.loads(raw)
+except Exception:
+    d = raw
+if msg and msg != "ok":          # "ok" 是默认成功语，不必再占一行
+    print("ok: %s" % msg)
+if isinstance(d, dict):
+    for k, v in d.items():
+        print("%s: %s" % (k, v if isinstance(v, str)
+                          else json.dumps(v, ensure_ascii=False)))
+elif d is not None:
+    print(d)
+PY
+}
+
 emit() {  # $1=json-string $2=message
-  if [[ "$JSON" == "1" ]]; then _json_ok "$1" "${2:-}"; else _json_ok "$1" "${2:-}"; fi
+  # V-35：这里原来是
+  #     if [[ "$JSON" == "1" ]]; then _json_ok …; else _json_ok …; fi
+  # 两个分支**字面相同**，于是 --json 从头到尾是个空操作 —— flag 解析了、
+  # 文档里每个命令都写着它、调用方以为能切格式，实际永远只有一种输出。
+  # 现在两种模式真的不同：默认人读，--json 机器读。
+  if [[ "$JSON" == "1" ]]; then _json_ok "$1" "${2:-}"; else _human_ok "$1" "${2:-}"; fi
 }
 
 # ------------------------------------------------------------------ 路径发现
@@ -76,6 +116,29 @@ _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _is_root() {  # $1=dir
   [[ -n "$1" && -d "$1" ]] || return 1
   [[ -f "$1/src/client.sh" || -f "$1/client.sh" || -d "$1/conf" || -f "$1/VERSION" || -f "$1/src/VERSION" || -f "$1/mihomo" ]]
+}
+
+# ★ 真实客户端布局判据（V-30 的修复核心）。
+#
+# 必须是"装过客户端"才会出现的东西：conf/providers、nodes/、subscriptions.json
+# 三者之一。服务端 ensure_dirs 只建 conf、conf/config.d、certs、out（见
+# src/server.sh:50），这三样一个都不建，所以服务端目录天然判不出来。
+#
+# 反面判据是 src/client.sh 存在 —— 它**不能**用：客户端与服务端在同一个仓库里，
+# 服务端根的 src/ 下当然也有 client.sh，只能证明"这是本项目的检出"，不能证明
+# "这台机器装了客户端"。
+_is_client_layout() {  # $1=dir
+  [[ -n "${1:-}" && -d "$1" ]] || return 1
+  [[ -d "$1/conf/providers" || -d "$1/nodes" || -f "$1/subscriptions.json" ]]
+}
+
+# 服务端布局的唯一硬标记：conf/config.d 由服务端 ensure_dirs 独占创建，
+# 客户端从不建（客户端建的是 conf/providers）。
+# 刻意**不看** src/server.sh：manifest 把 server.sh 也装进客户端目录，
+# 拿它判会把合法的纯客户端安装误判成服务端。
+_is_server_layout() {  # $1=dir
+  [[ -n "${1:-}" && -d "$1" ]] || return 1
+  [[ -d "$1/conf/config.d" ]]
 }
 
 if [[ -n "${MIHOMO_ROOT:-}" ]]; then
@@ -99,8 +162,35 @@ elif [[ -n "${MIHOMO_CLIENT_ROOT:-}" ]]; then
 else
   CLIENT_ROOT="${CLIENT_ROOT:-/root/catmi/mihomo-client}"
 fi
-# 若默认客户端根不存在但 ROOT 自带 client.sh，则回退到 ROOT
-if [[ ! -d "$CLIENT_ROOT" && -f "$ROOT/src/client.sh" ]]; then
+# ===================================================================
+# ★★ V-30 (P0) —— 客户端根**绝不允许**回落到服务端根 ★★
+#
+# 事故背景（这条注释是留给下一个改这里的人的，别删）：
+#   这里原本写的是
+#       if [[ ! -d "$CLIENT_ROOT" && -f "$ROOT/src/client.sh" ]]; then
+#           CLIENT_ROOT="$ROOT"
+#       fi
+#   "服务端根的 src/ 里有 client.sh" 这个条件几乎**恒真**（同一仓库），
+#   于是只要客户端根不存在，服务端目录就被当成客户端根：
+#       CLIENT_ROOT=$ROOT  →  CLI_CONF=$ROOT/conf
+#   接着 `kctl.sh client import` 会执行 `bash $ROOT/src/client.sh sub <url>`，
+#   而 src/client.sh 的 gen_config() 对配置是**全量重写**：
+#       open("$CLI_CONF/config.yaml", "w")     # client.sh:479 传参, :753 写入
+#   也就是直接在**服务端目录上覆盖 conf/config.yaml**（入站、证书路径、
+#   规则全在里面）。更糟的是 apply_change 会先 cp 一份备份，成功后再
+#   rm -f 掉备份 —— 事后没有可回滚的东西。
+#   而且这段还会在服务端目录里建出 conf/providers、nodes/、settings.env、
+#   .secret：一旦建过，服务端目录看起来就"像"客户端了，第二次连布局判据
+#   都会被骗过（所以下面还有一道 _client_available 的冲突校验兜底）。
+#
+# 现在的规则：
+#   1) 只有**真实客户端布局**（_is_client_layout）才允许回落；
+#   2) 回落的目标只能是"脚本自己所在的那个已装好的客户端目录"；
+#   3) 任何情况下 client.* 都要再过一遍 _client_available：CLI_CONF 必须
+#      真实存在，且不能与服务端 conf/ 重合。做不到就 UNSUPPORTED / 退出码 3
+#      —— 宁可报告"没有客户端"，也不猜。
+if [[ ! -d "$CLIENT_ROOT" ]] && _is_client_layout "$ROOT"; then
+  # 注意：这里 ROOT 必须是"装过客户端"的目录，不能再是"有 client.sh"的目录。
   CLIENT_ROOT="$ROOT"
 fi
 
@@ -111,11 +201,61 @@ fi
 : "${CLI_SUBS:=$CLIENT_ROOT/subscriptions.json}"
 : "${CLI_BIN:=$CLIENT_ROOT/mihomo}"
 
-# 定位 client.sh
+# 定位 client.sh —— **只在客户端根里找**。
+# 原来这个循环里还有 "$ROOT/src/client.sh" / "$ROOT/client.sh" / "$_script_dir/…"：
+# 这就是 V-30 的第二条通路 —— 就算 CLIENT_ROOT 没被回落，服务端根的 client.sh
+# 也会被当成"客户端组件已安装"，于是 _json_fail UNSUPPORTED 那道检查形同虚设。
+# 客户端目录是安装时用 manifest 铺的，src/client.sh 一定在里面，所以不需要
+# 从服务端根借。
 CLIENT_SH=""
-for c in "$CLIENT_ROOT/src/client.sh" "$CLIENT_ROOT/client.sh" "$ROOT/src/client.sh" "$ROOT/client.sh" "$_script_dir/src/client.sh" "$_script_dir/client.sh"; do
+for c in "$CLIENT_ROOT/src/client.sh" "$CLIENT_ROOT/client.sh"; do
   [[ -f "$c" ]] && { CLIENT_SH="$c"; break; }
 done
+
+# ★ 客户端能力是否真的可用（capabilities 与所有 client.* 命令共用这一条判据）。
+#
+# 三件事全过才算可用，缺一不可：
+#   1) 找到 client.sh（只在客户端根里找，见上）；
+#   2) CLI_CONF 目录**真实存在** —— gen_config 会往这里写 config.yaml，
+#      目录不存在说明客户端根本没装过；只看 client.sh 存在会把未安装的
+#      环境误报为可用（capabilities 早就这么修了，但 import/remove 没跟上，
+#      于是"能力探测说没有、import 却真的往下走"）。
+#   3) 不构成"同根双角色"冲突（见 _client_root_conflicts）。
+_client_root_conflicts() {
+  # 情况 A：客户端根与服务端根是同一个目录，且该目录有服务端硬标记。
+  #         这就是 V-30 的现场：CLIENT_CONF 会变成服务端 conf/。
+  if [[ "${CLIENT_ROOT:-}" == "${ROOT:-}" ]] && _is_server_layout "$ROOT"; then
+    return 0
+  fi
+  # 情况 B：调用方显式导出了 CLI_CONF，而它正指着服务端的 conf/。
+  #         变量是从环境继承的，可能上次跑留下的脏值。
+  if _is_server_layout "$ROOT" && [[ "${CLI_CONF:-}" == "$ROOT/conf" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+_client_available() {
+  [[ -n "${CLIENT_SH:-}" && -d "${CLI_CONF:-}" ]] || return 1
+  _client_root_conflicts && return 1
+  return 0
+}
+
+# 统一的"客户端不可用"出口：能力探测与每个 client.* 命令必须报同一个
+# 结论，否则又是第二套真源。REASON 里带上判据，别让运维猜。
+_client_unavailable_reason() {
+  if [[ -z "${CLIENT_SH:-}" ]]; then
+    printf '未安装客户端组件 (在 %s 下找不到 client.sh)' "${CLIENT_ROOT:-?}"
+  elif [[ ! -d "${CLI_CONF:-}" ]]; then
+    printf '未安装客户端组件 (客户端配置目录 %s 不存在)' "${CLI_CONF:-?}"
+  elif [[ "${CLIENT_ROOT:-}" == "${ROOT:-}" ]] && _is_server_layout "$ROOT"; then
+    printf '拒绝执行: 客户端根与服务端根重合 (%s 含 conf/config.d), 导入会覆盖服务端配置' "$ROOT"
+  elif _is_server_layout "$ROOT" && [[ "${CLI_CONF:-}" == "$ROOT/conf" ]]; then
+    printf '拒绝执行: CLI_CONF 指向服务端配置目录 (%s), 导入会覆盖服务端 config.yaml' "$CLI_CONF"
+  else
+    printf '未安装客户端组件'
+  fi
+}
 
 bin_path() {
   local c
@@ -138,7 +278,10 @@ ROLE="${KCTL_ROLE:-unknown}"
 detect_role() {
   if [[ -n "${KCTL_ROLE:-}" ]]; then printf '%s' "$KCTL_ROLE"; return; fi
   if [[ -n "${1:-}" ]]; then printf '%s' "$1"; return; fi
-  if [[ -d "$CLIENT_ROOT/conf/providers" || -f "$CLIENT_ROOT/subscriptions.json" || -f "$CLIENT_ROOT/src/client.sh" ]]; then
+  # 客户端角色同样按**布局**判，不再按 "src/client.sh 是否存在" ——
+  # 服务端根的 src/ 里也有 client.sh（同仓库），拿它判会把服务端报成客户端，
+  # 进而让 service 去 systemctl 一台上并不存在的 mihomo-client.service。
+  if _is_client_layout "$CLIENT_ROOT"; then
     printf 'client'; return
   fi
   if [[ -d "$ROOT/conf/config.d" || -f "$ROOT/src/server.sh" ]]; then
@@ -173,10 +316,13 @@ PY
 cmd_capabilities() {
   local role; role="$(detect_role)"
   local has_client="false" has_server="false"
-  # 只有当**客户端配置目录真实存在**时才算具备客户端能力。
+  # 只有当**客户端配置目录真实存在**、且不与服务端根冲突时才算具备客户端能力。
   # 只看"仓库里有 client.sh"会把未安装的环境误报为可用，
   # 调用方据此走 CLI 会直接失败。
-  if [[ -n "${CLIENT_SH:-}" && -d "${CLI_CONF:-}" ]]; then has_client="true"; fi
+  # 与 cmd_client_import / cmd_client_remove / cmd_client_apply 共用
+  # _client_available —— 探测结论和实际执行必须一致（V-35 的另一半：
+  # 之前探测要求 CLI_CONF 存在，import 却只查 client.sh，两边不同源）。
+  if _client_available; then has_client="true"; fi
   [[ -d "$CONFIGD_DIR" || -f "$ROOT/src/server.sh" ]] && has_server="true"
   ROLE="$role"
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" <<'PY'
@@ -287,6 +433,10 @@ PY
 
 # ------------------------------------------------------------------ client list
 cmd_client_list() {
+  # 只读命令，但能力探测说不支持时这里也必须说不支持 —— 否则调用方看到的
+  # 是"capabilities 不支持 / list 却成功返回空列表"，两种真源。
+  _client_available || _json_fail UNSUPPORTED "$(_client_unavailable_reason)" \
+    "$(printf '{"client_root":"%s","cli_conf":"%s"}' "$CLIENT_ROOT" "$CLI_CONF")" 3
   ROLE=client
   python3 - "$CLIENT_ROOT" "$CLI_SUBS_FILE" "$CLI_PROVIDERS_DIR" <<'PY' > /tmp/.kctl-cl.$$
 import json, os, sys, glob, re
@@ -352,7 +502,11 @@ PY
 
 # ------------------------------------------------------------------ client import
 cmd_client_import() {
-  [[ -n "$CLIENT_SH" ]] || _json_fail UNSUPPORTED "未安装客户端组件" "null" 3
+  # V-35：这里原来只查 [[ -n "$CLIENT_SH" ]]，而 capabilities 那时已经要求
+  # CLI_CONF 真实存在 —— 探测说"不支持"，import 却照样往下跑（并且真的会
+  # 让 client.sh 去重写 $CLI_CONF/config.yaml）。现在两边同源。
+  _client_available || _json_fail UNSUPPORTED "$(_client_unavailable_reason)" \
+    "$(printf '{"client_root":"%s","cli_conf":"%s"}' "$CLIENT_ROOT" "$CLI_CONF")" 3
   local url="" file="" prefix="" sid="" name="" dry=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -362,7 +516,6 @@ cmd_client_import() {
       --source-id) sid="${2:-}"; shift 2 ;;
       --name) name="${2:-}"; shift 2 ;;
       --dry-run) dry=1; shift ;;
-      --json) shift ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
   done
@@ -442,12 +595,12 @@ PY
 
 # ------------------------------------------------------------------ client remove
 cmd_client_remove() {
-  [[ -n "$CLIENT_SH" ]] || _json_fail UNSUPPORTED "未安装客户端组件" "null" 3
+  _client_available || _json_fail UNSUPPORTED "$(_client_unavailable_reason)" \
+    "$(printf '{"client_root":"%s","cli_conf":"%s"}' "$CLIENT_ROOT" "$CLI_CONF")" 3
   local sid=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --source-id) sid="${2:-}"; shift 2 ;;
-      --json) shift ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
   done
@@ -523,6 +676,8 @@ PY
 
 # ------------------------------------------------------------------ client check
 cmd_client_check() {
+  _client_available || _json_fail UNSUPPORTED "$(_client_unavailable_reason)" \
+    "$(printf '{"client_root":"%s","cli_conf":"%s"}' "$CLIENT_ROOT" "$CLI_CONF")" 3
   ROLE=client
   local bin
   if ! bin="$(bin_path)"; then _json_fail DEPENDENCY_MISSING "找不到 mihomo 二进制" "null" 7; fi
@@ -545,7 +700,8 @@ PY
 
 # ------------------------------------------------------------------ client apply
 cmd_client_apply() {
-  [[ -n "$CLIENT_SH" ]] || _json_fail UNSUPPORTED "未安装客户端组件" "null" 3
+  _client_available || _json_fail UNSUPPORTED "$(_client_unavailable_reason)" \
+    "$(printf '{"client_root":"%s","cli_conf":"%s"}' "$CLIENT_ROOT" "$CLI_CONF")" 3
   export CLI_ROOT="$CLIENT_ROOT" CLIENT_ROOT="$CLIENT_ROOT"
   export CLI_BIN="$(bin_path 2>/dev/null || echo "$CLIENT_ROOT/mihomo")"
   # shellcheck source=/dev/null
