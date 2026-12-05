@@ -50,3 +50,10 @@ src/core_install.sh
 src/server.sh
 src/client.sh
 src/VERSION
+# 仓库根的分发文件：装在**安装根**, 不在 src/ 下。
+# 加进来之前它不在任何分发路径上 —— 全新安装与自动更新都不会落下它, 于是
+# PCC 的 kernelcli 在生产机上找不到 kctl.sh (CLI 通道整条不可用)。
+# 消费方对"根目录条目"的处理约定: 原子落地 (临时文件 + mv) / 拉取失败只 warn /
+# **绝不先删旧文件** —— 见 install.sh 的 _kctl_install_from 与
+# src/lib/core_mgmt.sh 的 _m_kctl_install_from。
+kctl.sh

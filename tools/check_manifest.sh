@@ -37,6 +37,10 @@ for d in src/lib src/conf src/share; do
     done
 done
 actual+=("src/core_install.sh" "src/server.sh" "src/client.sh")
+# 仓库根的分发文件: 装在**安装根**, 不在 src/ 下 (manifest 允许根目录条目)。
+# 不登记在这里, "新增文件忘了登记" 那一节就永远看不见它 —— V-00 正是这个形状:
+# kctl.sh 在仓库根、不在清单里, 于是全新安装和自动更新都漏下它。
+actual+=("kctl.sh")
 
 rc=0
 
@@ -80,10 +84,11 @@ check_list_against_manifest() {
         line="${line%%#*}"
         line="$(printf '%s' "$line" | tr -d '[:space:]')"
         [[ -n "$line" ]] && got+=("$line")
-    # 只取形如 src/... 的路径 —— 否则会把上面"读清单"那段代码里的
-    # $tmp/manifest.txt、$(printf ...) 之类也当成清单条目。
+    # 只取形如 src/... 的路径, 以及清单允许的**根目录条目** (当前只有 kctl.sh)
+    # —— 否则会把上面"读清单"那段代码里的 $tmp/manifest.txt、$(printf ...)
+    # 之类也当成清单条目。根条目按白名单精确匹配, 不放开任意顶层文件名。
     done < <(sed -n "/${startpat}/,/^[[:space:]]*)/p" "$file" \
-             | grep -oE '"[^"]+"' | tr -d '"' | grep -E '^src/')
+             | grep -oE '"[^"]+"' | tr -d '"' | grep -E '^src/|^kctl\.sh$')
     if [[ ${#got[@]} -eq 0 ]]; then
         echo "  ⚠  $label: 没解析到清单 (结构变了? 请同步更新本检查)"
         return 0
@@ -107,6 +112,10 @@ check_list_against_manifest() {
 }
 
 check_list_against_manifest "core_mgmt.sh 兜底清单" "src/lib/core_mgmt.sh" "files=($"
+# install.sh 也有一份兜底清单 (清单拉不下来时才用)。它此前**少了 5 个文件**
+# (naming.py / naming_migrate.py / server_extra.sh / link_check.py / VERSION),
+# 没人发现 —— 因为没有闸门。现在两份兜底都机械比对。
+check_list_against_manifest "install.sh 兜底清单" "install.sh" "_FALLBACK_FILES=($"
 
 echo ""
 if [[ "$rc" -eq 0 ]]; then

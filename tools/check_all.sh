@@ -83,7 +83,9 @@ run_gate "pre-push 钩子" git_hook
 printf "\n${CYAN}── 语法 ──${RESET}\n"
 syntax_shell() {
     local bad=0 f
-    for f in src/*.sh src/lib/*.sh src/conf/*.sh src/share/*.sh tools/*.sh install.sh; do
+    # kctl.sh 也在这里: 它是仓库根的分发文件 (清单里的根目录条目), 语法坏了
+    # 等于 CLI 通道整条不可用, 而 panels 的 syntax 闸门只管 src/。
+    for f in src/*.sh src/lib/*.sh src/conf/*.sh src/share/*.sh tools/*.sh install.sh kctl.sh; do
         [[ -f "$f" ]] || continue
         bash -n "$f" 2>/dev/null || { printf "❌ %s\n" "$f"; bad=1; }
     done
