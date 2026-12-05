@@ -64,6 +64,17 @@ PY
   exit "$rc"
 }
 
+# "键后必须有值"的参数统一守卫。缺值（含值为空）一律 INVALID_ARGUMENT(2)，立即返回。
+# 旧写法 `--url) url="${2:-}"; shift 2 ;;` 的坑：当 `--url` 是**最后一个**参数时
+# `$#` 只剩 1，`shift 2` 越界（本脚本没有 set -e，越界只返回非 0）→ `$1` 仍是
+# `--url`、`$#` 仍是 1 → while 条件永远成立 → **死循环**（实测 timeout 8 打到 124）。
+# 所有"键+值"分支必须先过这道闸门（sing-box 侧批次 1 修过同款，这里是漏网）。
+_need_value() {  # $1=选项名 $2=$#（当前剩余参数个数） $3=值
+  if [[ ${2:-0} -lt 2 || -z "${3:-}" ]]; then
+    _json_fail INVALID_ARGUMENT "参数 $1 缺少值（用法: $1 <VALUE>）" "null" 2
+  fi
+}
+
 _json_ok() {  # $1=data(json) $2=message
   python3 - "$1" "${2:-}" "$PROJECT" "$SCHEMA" "${VER:-unknown}" "${ROLE:-unknown}" <<'PY'
 import json, sys
@@ -118,17 +129,32 @@ _is_root() {  # $1=dir
   [[ -f "$1/src/client.sh" || -f "$1/client.sh" || -d "$1/conf" || -f "$1/VERSION" || -f "$1/src/VERSION" || -f "$1/mihomo" ]]
 }
 
-# ★ 真实客户端布局判据（V-30 的修复核心）。
+# ★ 真实客户端布局判据（V-30 的修复核心；V-36 收紧）。
 #
-# 必须是"装过客户端"才会出现的东西：conf/providers、nodes/、subscriptions.json
-# 三者之一。服务端 ensure_dirs 只建 conf、conf/config.d、certs、out（见
-# src/server.sh:50），这三样一个都不建，所以服务端目录天然判不出来。
+# 必须是"装过客户端"才会出现的东西：conf/ 目录 + conf/providers、nodes/、
+# subscriptions.json 三者之一。服务端 ensure_dirs 只建 conf、conf/config.d、
+# certs、out（见 src/server.sh:50），providers/nodes/subscriptions.json 一个
+# 都不建，所以纯服务端根天然判不出来。
+#
+# 两个**必要条件**，缺一不可（V-36 收紧，原来只判后一半，判据过宽）：
+#   1) ! _is_server_layout —— 服务端硬标记 conf/config.d 一票否决。
+#      服务端根上完全可能残留 nodes/、subscriptions.json（旧版本 client.* 误写
+#      到这个根留下的），只按"有客户端特征"判会把**服务端根**判成客户端根，
+#      进而让 import 的 gen_config 去重写服务端的 conf/config.yaml。
+#      "存在 config.d 时即便也有 nodes/ 也返回 false" 就是这个意思。
+#   2) 有 conf/ —— 客户端根一定带 conf/（client.sh ensure_dirs + gen_config），
+#      而 _client_available 本来就要求 CLI_CONF 存在，所以这条不会误杀任何
+#      "真能用"的客户端根，只是把"只有一个 nodes/ 的空壳目录"排除掉。
 #
 # 反面判据是 src/client.sh 存在 —— 它**不能**用：客户端与服务端在同一个仓库里，
 # 服务端根的 src/ 下当然也有 client.sh，只能证明"这是本项目的检出"，不能证明
 # "这台机器装了客户端"。
 _is_client_layout() {  # $1=dir
   [[ -n "${1:-}" && -d "$1" ]] || return 1
+  # 与 _is_server_layout 互斥：服务端布局一票否决（注释见上 1)）。
+  _is_server_layout "$1" && return 1
+  # 必要条件：客户端配置根目录
+  [[ -d "$1/conf" ]] || return 1
   [[ -d "$1/conf/providers" || -d "$1/nodes" || -f "$1/subscriptions.json" ]]
 }
 
@@ -222,14 +248,29 @@ done
 #      于是"能力探测说没有、import 却真的往下走"）。
 #   3) 不构成"同根双角色"冲突（见 _client_root_conflicts）。
 _client_root_conflicts() {
-  # 情况 A：客户端根与服务端根是同一个目录，且该目录有服务端硬标记。
-  #         这就是 V-30 的现场：CLIENT_CONF 会变成服务端 conf/。
-  if [[ "${CLIENT_ROOT:-}" == "${ROOT:-}" ]] && _is_server_layout "$ROOT"; then
+  # 情况 A（V-36 新增，覆盖审核实测的绕过）：CLIENT_ROOT 自身就是**服务端布局**。
+  #   判据是 conf/config.d —— 服务端 ensure_dirs 独占创建的硬标记，客户端从不建
+  #   （客户端建的是 conf/providers）。只要它存在，无论 CLIENT_ROOT 与 ROOT 是否
+  #   同一个目录、里面有没有 nodes/、subscriptions.json 这类客户端特征残留，
+  #   这个根都不能当客户端用：gen_config 全量重写的路径是 $CLI_CONF/config.yaml，
+  #   而 $CLI_CONF 就落在服务端的 conf/ 里。
+  #   审核实测的绕过形态：
+  #       MIHOMO_ROOT=/tmp/mh-other MIHOMO_CLIENT_ROOT=/tmp/mh-srv-nodes
+  #   （后者是服务端根，但被旧版本 client.* 写过 nodes/）→ 修前
+  #   capabilities 报 client.list supported=true、client list exit 0。
+  if _is_server_layout "${CLIENT_ROOT:-}"; then
     return 0
   fi
-  # 情况 B：调用方显式导出了 CLI_CONF，而它正指着服务端的 conf/。
+  # 情况 B：客户端根与服务端根是同一个目录，且该目录有服务端硬标记。
+  #         这就是 V-30 的现场：CLIENT_CONF 会变成服务端 conf/。
+  #         情况 A 已经能覆盖它（服务端根必然有 config.d），这里显式保留，
+  #         让"同根即冲突"这条规则不依赖情况 A 的写法被谁改掉。
+  if [[ "${CLIENT_ROOT:-}" == "${ROOT:-}" ]] && _is_server_layout "${ROOT:-}"; then
+    return 0
+  fi
+  # 情况 C：调用方显式导出了 CLI_CONF，而它正指着服务端的 conf/。
   #         变量是从环境继承的，可能上次跑留下的脏值。
-  if _is_server_layout "$ROOT" && [[ "${CLI_CONF:-}" == "$ROOT/conf" ]]; then
+  if _is_server_layout "${ROOT:-}" && [[ "${CLI_CONF:-}" == "${ROOT:-}/conf" ]]; then
     return 0
   fi
   return 1
@@ -243,15 +284,22 @@ _client_available() {
 
 # 统一的"客户端不可用"出口：能力探测与每个 client.* 命令必须报同一个
 # 结论，否则又是第二套真源。REASON 里带上判据，别让运维猜。
+#
+# V-36：冲突类原因排在**最前**。以前这里先报"未安装客户端组件"，而审核那种
+# "CLIENT_ROOT 是个服务端根"的现场 client.sh 是找得到的，于是报出来的原因
+# 和真实拦住它的判据完全对不上（capabilities 的 reason 更是硬编码了一句话）。
+# 顺序 = 判据的优先级：先说是"服务端根"这种硬冲突，再说缺组件。
 _client_unavailable_reason() {
-  if [[ -z "${CLIENT_SH:-}" ]]; then
+  if [[ "${CLIENT_ROOT:-}" == "${ROOT:-}" ]] && _is_server_layout "${ROOT:-}"; then
+    printf '拒绝执行: 客户端根与服务端根重合 (%s 含 conf/config.d), 导入会覆盖服务端配置' "${ROOT:-?}"
+  elif _is_server_layout "${CLIENT_ROOT:-}"; then
+    printf '拒绝执行: 客户端根是服务端布局 (%s 含 conf/config.d), 导入会覆盖服务端配置' "${CLIENT_ROOT:-?}"
+  elif _is_server_layout "${ROOT:-}" && [[ "${CLI_CONF:-}" == "${ROOT:-}/conf" ]]; then
+    printf '拒绝执行: CLI_CONF 指向服务端配置目录 (%s), 导入会覆盖服务端 config.yaml' "${CLI_CONF:-?}"
+  elif [[ -z "${CLIENT_SH:-}" ]]; then
     printf '未安装客户端组件 (在 %s 下找不到 client.sh)' "${CLIENT_ROOT:-?}"
   elif [[ ! -d "${CLI_CONF:-}" ]]; then
     printf '未安装客户端组件 (客户端配置目录 %s 不存在)' "${CLI_CONF:-?}"
-  elif [[ "${CLIENT_ROOT:-}" == "${ROOT:-}" ]] && _is_server_layout "$ROOT"; then
-    printf '拒绝执行: 客户端根与服务端根重合 (%s 含 conf/config.d), 导入会覆盖服务端配置' "$ROOT"
-  elif _is_server_layout "$ROOT" && [[ "${CLI_CONF:-}" == "$ROOT/conf" ]]; then
-    printf '拒绝执行: CLI_CONF 指向服务端配置目录 (%s), 导入会覆盖服务端 config.yaml' "$CLI_CONF"
   else
     printf '未安装客户端组件'
   fi
@@ -287,7 +335,10 @@ detect_role() {
   if [[ -d "$ROOT/conf/config.d" || -f "$ROOT/src/server.sh" ]]; then
     printf 'server'; return
   fi
-  if [[ -n "$CLIENT_SH" ]]; then printf 'client'; return; fi
+  # V-36：最后一道兜底也要求"不是服务端根冲突" —— 否则 CLIENT_ROOT 是服务端根、
+  # ROOT 又是个空目录时，这里会报 role=client，而同一份 capabilities 里
+  # client.* 全是 unsupported，等于自己打自己脸。
+  if [[ -n "$CLIENT_SH" ]] && ! _client_root_conflicts; then printf 'client'; return; fi
   printf 'unknown'
 }
 
@@ -325,9 +376,14 @@ cmd_capabilities() {
   if _client_available; then has_client="true"; fi
   [[ -d "$CONFIGD_DIR" || -f "$ROOT/src/server.sh" ]] && has_server="true"
   ROLE="$role"
-  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" <<'PY'
+  # V-36：reason 不再硬编码"未安装客户端组件"。审核指出：client.* 被拒的真实
+  # 原因可能是"客户端根是服务端布局"，而调用方拿到的 reason 却是"没装客户端"，
+  # 于是在错的方向上排查。这里复用 _client_unavailable_reason —— 与真正拦住
+  # client.* 的是同一句话（同源）。可用时该参数不会被输出。
+  local client_reason; client_reason="$(_client_unavailable_reason)"
+  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" <<'PY'
 import json, sys
-role, hc, hs, schema, croot, cdir = sys.argv[1:7]
+role, hc, hs, schema, croot, cdir, reason = sys.argv[1:8]
 b = lambda s: s == "true"
 print(json.dumps({
   "schema": int(schema),
@@ -337,7 +393,7 @@ print(json.dumps({
     "status":             {"supported": True, "since": 1},
     "capabilities":       {"supported": True, "since": 1},
     "client.list":        {"supported": b(hc), "since": 1 if b(hc) else None,
-                           "reason": None if b(hc) else "未安装客户端组件"},
+                           "reason": None if b(hc) else reason},
     # isolated：每次导入落成独立 provider 文件（providers/<prefix>.yaml）
     # + 独立台账记录，多来源按前缀天然隔离。已在真实客户端目录副本上验证：
     # 两个来源各生成一个 provider、删除其一不影响另一个、配置校验通过。
@@ -345,13 +401,13 @@ print(json.dumps({
                            "isolated": True if b(hc) else False,
                            "isolation": "per-provider-file" if b(hc) else None,
                            "modes": ["url", "file"] if b(hc) else [],
-                           "reason": None if b(hc) else "未安装客户端组件"},
+                           "reason": None if b(hc) else reason},
     "client.remove":      {"supported": b(hc), "since": 1 if b(hc) else None,
-                           "reason": None if b(hc) else "未安装客户端组件"},
+                           "reason": None if b(hc) else reason},
     "client.check":       {"supported": b(hc), "since": 1 if b(hc) else None,
-                           "reason": None if b(hc) else "未安装客户端组件"},
+                           "reason": None if b(hc) else reason},
     "client.apply":       {"supported": b(hc), "since": 1 if b(hc) else None,
-                           "reason": None if b(hc) else "未安装客户端组件"},
+                           "reason": None if b(hc) else reason},
     "server.nodes":       {"supported": b(hs), "since": 1 if b(hs) else None,
                            "reason": None if b(hs) else "未安装服务端组件"},
     "server.node.create": {"supported": False, "reason": "协议脚本为交互式，需上游参数化"},
@@ -510,11 +566,13 @@ cmd_client_import() {
   local url="" file="" prefix="" sid="" name="" dry=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --url) url="${2:-}"; shift 2 ;;
-      --file) file="${2:-}"; shift 2 ;;
-      --prefix) prefix="${2:-}"; shift 2 ;;
-      --source-id) sid="${2:-}"; shift 2 ;;
-      --name) name="${2:-}"; shift 2 ;;
+      # V-36：所有"键+值"参数统一过 _need_value。原来的 `shift 2` 在键是
+      # 最后一个参数时越界不前进 → while 死循环（timeout 8 → 124）。
+      --url)       _need_value --url       "$#" "${2:-}"; url="$2";    shift 2 ;;
+      --file)      _need_value --file      "$#" "${2:-}"; file="$2";   shift 2 ;;
+      --prefix)    _need_value --prefix    "$#" "${2:-}"; prefix="$2"; shift 2 ;;
+      --source-id) _need_value --source-id "$#" "${2:-}"; sid="$2";    shift 2 ;;
+      --name)      _need_value --name      "$#" "${2:-}"; name="$2";   shift 2 ;;
       --dry-run) dry=1; shift ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
@@ -600,7 +658,7 @@ cmd_client_remove() {
   local sid=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --source-id) sid="${2:-}"; shift 2 ;;
+      --source-id) _need_value --source-id "$#" "${2:-}"; sid="$2"; shift 2 ;;
       *) _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
   done
@@ -649,12 +707,35 @@ PY
     return 0
   fi
 
-  # 删除 provider 文件与该前缀的节点记录
-  rm -f "$CLI_PROVIDERS/$prefix.yaml" "$CLI_PROVIDERS/$sid.yaml" 2>/dev/null || true
-  rm -f "$CLI_NODES/$prefix.txt" "$CLI_NODES/$prefix.meta" 2>/dev/null || true
-  rm -f "$CLI_NODES/$prefix"* 2>/dev/null || true
-  # 复用 subs_del
-  subs_del "$prefix" >/dev/null 2>&1 || true
+  # 删除 provider 文件与该前缀的节点记录。
+  # V-36：这里原是 `rm ... || true` / `subs_del ... || true` —— 删除失败（只读
+  # 挂载、权限、台账 JSON 损坏）被**静默吞掉**，命令照样报 removed，用户以为
+  # 删干净了，实际 provider 还在、下次 apply 又把节点写回配置。现在失败一律
+  # 记进 warnings（stderr 也打一条 WARN），并在结果里如实字段化；删完再复核
+  # 一遍文件是否真的消失，绝不假装成功。
+  local -a warns=()
+  local f
+  rm -f "$CLI_PROVIDERS/$prefix.yaml" "$CLI_PROVIDERS/$sid.yaml" 2>/dev/null \
+    || warns+=("provider 文件删除失败: $CLI_PROVIDERS/$prefix.yaml")
+  rm -f "$CLI_NODES/$prefix.txt" "$CLI_NODES/$prefix.meta" 2>/dev/null \
+    || warns+=("节点记录删除失败: $CLI_NODES/$prefix.txt")
+  rm -f "$CLI_NODES/$prefix"* 2>/dev/null \
+    || warns+=("节点文件删除失败: $CLI_NODES/$prefix*")
+  for f in "$CLI_PROVIDERS/$prefix.yaml" "$CLI_PROVIDERS/$sid.yaml" \
+           "$CLI_NODES/$prefix.txt" "$CLI_NODES/$prefix.meta"; do
+    [[ -e "$f" ]] && warns+=("删除后文件仍存在: $f")
+  done
+  # 复用 subs_del；台账不存在且本来就没有记录时不算失败（本地文件导入无台账）。
+  if [[ -f "$CLI_SUBS" ]]; then
+    if ! subs_del "$prefix" >/dev/null 2>&1; then
+      warns+=("订阅台账删除失败 (subs_del $prefix): $CLI_SUBS")
+    elif [[ -n "$rec" ]] && [[ -n "$(subs_get "$prefix" 2>/dev/null || true)" ]]; then
+      warns+=("订阅台账仍保留记录: $prefix ($CLI_SUBS)")
+    fi
+  elif [[ -n "$rec" ]]; then
+    warns+=("订阅台账缺失, 记录未删除: $CLI_SUBS")
+  fi
+  for f in "${warns[@]+"${warns[@]}"}"; do printf 'WARN: %s\n' "$f" >&2; done
 
   # apply_change 全量重建 + 重启
   local apply_out rc
@@ -667,11 +748,20 @@ print(json.dumps({"source_id": sys.argv[1], "removed": True, "apply_ok": False})
 PY
 )" 1
   fi
-  emit "$(python3 - "$prefix" <<'PY'
+  # 结果里如实带上 warnings；有 warning 时 message 也改，别让调用方把
+  # "部分删除失败"当成 "removed"（退出码仍是 0：节点确实已从配置里移除，
+  # 但残留文件需要人处理 —— 这属于"半成功"，不是内部错误）。
+  local warn_json="[]" msg="removed"
+  if [[ ${#warns[@]} -gt 0 ]]; then
+    warn_json="$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1:],ensure_ascii=False))' "${warns[@]}")"
+    msg="removed_with_warnings"
+  fi
+  emit "$(python3 - "$prefix" "$warn_json" <<'PY'
 import json, sys
-print(json.dumps({"source_id": sys.argv[1], "removed": True, "apply_ok": True}))
+print(json.dumps({"source_id": sys.argv[1], "removed": True, "apply_ok": True,
+                  "warnings": json.loads(sys.argv[2])}, ensure_ascii=False))
 PY
-)" "removed"
+)" "$msg"
 }
 
 # ------------------------------------------------------------------ client check
@@ -802,7 +892,7 @@ case "$CMD" in
   capabilities) cmd_capabilities ;;
   status)
     role=""
-    if [[ ${1:-} == "--role" ]]; then role="${2:-}"; shift 2 || true; fi
+    if [[ ${1:-} == "--role" ]]; then _need_value --role "$#" "${2:-}"; role="$2"; shift 2; fi
     cmd_status "${role:-}" ;;
   client)
     sub="${1:-}"; shift || true
