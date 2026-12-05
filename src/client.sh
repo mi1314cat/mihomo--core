@@ -675,7 +675,7 @@ cfg = {
             "*.lan", "localhost", "*.local", "+.msftconnecttest.com",
             "+.stun.*", "+.stun.*.*", "time.*", "+.pool.ntp.org",
             "+.apple.com", "+.icloud.com", "+.icloud-content.com",
-            "+.market.miui.com",
+            "+.market.xiaomi.com",
         ],
         # 服务器 IP 域名要用明文 DNS 解出来 —— 这一步必须在代理之外,
         # 否则第一次启动时还没有可用的代理链路。
