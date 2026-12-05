@@ -185,6 +185,17 @@ if [[ -n "${CLIENT_ROOT:-}" ]]; then
   :
 elif [[ -n "${MIHOMO_CLIENT_ROOT:-}" ]]; then
   CLIENT_ROOT="$MIHOMO_CLIENT_ROOT"
+elif _is_client_layout "$_script_dir"; then
+  # 本脚本就**装在客户端根里**（manifest 把它铺到安装根，服务端/客户端各一份），
+  # 此时客户端根就是它自己所在目录 —— 不该再去猜默认路径。实测影响：自定义
+  # CLI_ROOT（或非 /root/catmi/mihomo-client 的客户端目录）里 `kctl.sh
+  # capabilities` 会因为默认路径不存在而把角色报成 server，进而去 systemctl
+  # 一台上并不存在的 mihomo-client.service。
+  #
+  # ★ 这条**不是** V-30 的回退：判据仍是真实客户端布局（conf/ + providers /
+  #   nodes / subscriptions.json，且不能被 conf/config.d 一票否决），装在服务端
+  #   根时这里恒为假；"客户端根绝不回落到服务端根" 的 P0 保护原样保留。
+  CLIENT_ROOT="$_script_dir"
 else
   CLIENT_ROOT="${CLIENT_ROOT:-/root/catmi/mihomo-client}"
 fi
@@ -354,7 +365,7 @@ CLI_SUBS_FILE="$CLIENT_ROOT/subscriptions.json"
 cmd_version() {
   ROLE="$(detect_role)"
   local core="unknown"
-  if b="$(bin_path)"; then core="$("$b" -v 2>/dev/null | head -1)"; fi
+  if b="$(bin_path)"; then core="$("$b" -v 2>/dev/null | awk 'NR==1')"; fi
   emit "$(python3 - "$PROJECT" "$VER" "$core" "$SCHEMA" <<'PY'
 import json, sys
 p, v, c, s = sys.argv[1:5]
@@ -473,7 +484,7 @@ for n in names:
 print(json.dumps(out))
 PY
 )"
-  local core=""; if b="$(bin_path)"; then core="$("$b" -v 2>/dev/null | head -1)"; fi
+  local core=""; if b="$(bin_path)"; then core="$("$b" -v 2>/dev/null | awk 'NR==1')"; fi
   emit "$(python3 - "$role" "$installed" "$nodes" "$providers" "$units" "$core" "$CLIENT_ROOT" "$ROOT" <<'PY'
 import json, sys
 role, installed, nodes, providers, units, core, croot, root = sys.argv[1:9]
@@ -610,7 +621,7 @@ PY
   after="$(ls "$CLI_PROVIDERS_DIR"/*.yaml 2>/dev/null | wc -l)"
   after_list="$(ls "$CLI_PROVIDERS_DIR"/*.yaml 2>/dev/null | sed 's#.*/##' | sort)"
   # 找新增或变更的 provider
-  new_provider="$(comm -13 <(printf '%s\n' "$before_list") <(printf '%s\n' "$after_list") | head -1 | sed 's/\.yaml$//')"
+  new_provider="$(comm -13 <(printf '%s\n' "$before_list") <(printf '%s\n' "$after_list") | awk 'NR==1' | sed 's/\.yaml$//')"
   if [[ -z "$new_provider" ]]; then
     # 可能原地更新：取 url 匹配的 subscription
     new_provider="$csub"

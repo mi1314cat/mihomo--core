@@ -30,8 +30,14 @@ REPO_MIRRORS=(
 
 # 整包 (tar.gz) 下载源 —— 逐个 raw 拉 40+ 个文件实测 7.7 秒, 一个整包 1 秒。
 # 这是"从 GitHub 进面板时卡一下"的主要来源。
+#
+# 第一条允许用 TAR_SOURCE 覆盖, 和 REPO_RAW / REPO_PROXY 一个道理:
+#   * 自建镜像 / 内网源 (整包放在别处, 不想让安装器去碰 github);
+#   * 可重复的验证 —— 把仓库副本打成 tar.gz 放本地, 用 file:// 注入,
+#     才能断言"整包这条快路径真的会把仓库根的 kctl.sh 装下去"。
+# 不设就完全保持原有行为 (生产默认值不变)。
 TAR_SOURCES=(
-    "https://codeload.github.com/mi1314cat/mihomo--core/tar.gz/refs/heads/main"
+    "${TAR_SOURCE:-https://codeload.github.com/mi1314cat/mihomo--core/tar.gz/refs/heads/main}"
     "https://ghproxy.net/https://github.com/mi1314cat/mihomo--core/archive/refs/heads/main.tar.gz"
     "https://gh-proxy.com/https://github.com/mi1314cat/mihomo--core/archive/refs/heads/main.tar.gz"
 )
@@ -291,9 +297,59 @@ fetch() {  # fetch <远端相对路径> <本地路径>
     return 1
 }
 
+# ---------- kctl.sh (仓库根的那个文件, 不在 src/ 下) ----------
+#
+# kctl.sh 是 PCC 的 CLI 薄适配层, 也是**唯一装在安装根、而不是 src/ 下**的
+# 分发文件。它不能走上面 fetch() 的通用循环, 原因有三条, 每条都是硬约束:
+#
+#   1) fetch() 第一件事是 `rm -f "$dst"` —— 对 src/ 下的面板文件无所谓
+#      (反正整包/清单失败会 die 重来), 但对 kctl.sh 就是**下载失败先把用户
+#      手上能用的旧 kctl 删了**, 装完既没有新的也没有旧的。
+#   2) fetch() 失败时调用方一律 die。kctl.sh 是可选通道: 拉不到只该 warn,
+#      不能把整套面板安装打断 (面板没有 kctl 也能用)。
+#   3) 落点必须原子: 先下到**同目录**临时文件, 语法检查通过、chmod 之后
+#      再 `mv` —— 同目录 mv 是 rename(2), 不会留下半截文件。
+#
+# 所以这里给 kctl 单独一套: 失败只 warn / 绝不先删旧文件 / 临时文件 + mv。
+KCTL_FILE="kctl.sh"
+KCTL_MODE="755"
+
+# 把已存在的 kctl 文件原子装到 <根>/kctl.sh。失败时**不碰**旧文件。
+_kctl_install_from() {  # $1=源文件  $2=安装根
+    local src="$1" root="$2" tmp
+    [[ -f "$src" ]] || return 1
+    # 语法不过关的文件不能覆盖旧版本 —— 旧版本至少还能跑。
+    bash -n "$src" 2>/dev/null || { warn "$KCTL_FILE 语法检查未通过, 保留旧版本"; return 1; }
+    mkdir -p "$root" 2>/dev/null || return 1
+    tmp="$root/.$KCTL_FILE.new.$$"
+    cp -f "$src" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    chmod "$KCTL_MODE" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$root/$KCTL_FILE" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# 从远端拉一次 kctl.sh 并原子安装。0=装好, 1=没装成 (调用方只 warn)
+_fetch_kctl() {  # $1=安装根
+    local root="$1" tmp="$1/.$KCTL_FILE.dl.$$"
+    if ! fetch "$KCTL_FILE" "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        warn "$KCTL_FILE 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+        return 1
+    fi
+    if _kctl_install_from "$tmp" "$root"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    warn "$KCTL_FILE 安装失败, 已安装的旧版本原样保留"
+    return 1
+}
+
 # 整包下载: 一次 tar.gz 拿全部 src/, 替代"逐个 raw 下 40+ 个文件"。
 fetch_tarball() { # <目标根目录>
     local dst="$1" url tmp ex top
+    # 上一轮可能残留的暂存 kctl (只在本次包真的带 kctl.sh 时才重写)
+    rm -f "$dst/.$KCTL_FILE.staged" 2>/dev/null
     for url in "${TAR_SOURCES[@]}"; do
         tmp=$(mktemp) || continue
         if curl -fsSL --connect-timeout 5 --max-time 60 $(_cargs) "$url" -o "$tmp" 2>/dev/null \
@@ -304,6 +360,12 @@ fetch_tarball() { # <目标根目录>
                 if [[ -n "$top" && -f "$top/src/manifest.txt" ]]; then
                     mkdir -p "$dst"
                     cp -rf "$top/src/." "$dst/src/" 2>/dev/null
+                    # 仓库根的 kctl.sh (清单里的根目录条目) 也一起拿出来, 但先放成
+                    # 暂存名: $dst 在 fetch_repo 里就是**安装根**, 直接覆盖可能留下
+                    # 半截文件。落地的原子性由调用方走 _kctl_install_from 负责。
+                    if [[ -f "$top/kctl.sh" ]]; then
+                        cp -f "$top/kctl.sh" "$dst/.$KCTL_FILE.staged" 2>/dev/null || true
+                    fi
                     rm -rf "$ex" "$tmp"
                     return 0
                 fi
@@ -324,20 +386,30 @@ fetch_tarball() { # <目标根目录>
 # 报错只在启动瞬间刷三行, 用户根本不会注意到, 直到点「添加节点」才发现
 # 命令不存在。清单挪进仓库变成 src/manifest.txt 之后, 它和代码在同一个
 # 提交里, 改代码时更容易被一起改到, 而且能用 tools/check_manifest.sh 卡住。
+#
+# ★ 这份兜底**必须和清单逐条一致** (此前悄悄少了 5 个: naming.py /
+#   naming_migrate.py / server_extra.sh / link_check.py / VERSION, 于是清单
+#   拉不下来的机器会装出一个少了命名迁移/落地检测的面板)。现在
+#   tools/check_manifest.sh 会把 install.sh 这份也机械比对, 不再靠"记得同步"。
 _FALLBACK_FILES=(
     "src/lib/cdn.sh" "src/lib/cert.sh" "src/lib/cert_sync.sh" "src/lib/core_mgmt.sh"
     "src/lib/dl_route.sh" "src/lib/dns.sh" "src/lib/dns_edit.py"
     "src/lib/env.sh" "src/lib/envtool.py"
     "src/lib/fw.sh" "src/lib/lan_dispatch.sh" "src/lib/merge.py"
+    "src/lib/naming.py" "src/lib/naming_migrate.py"
     "src/lib/portcheck.sh" "src/lib/preset.sh" "src/lib/rules_bind.sh"
+    "src/lib/server_extra.sh"
     "src/lib/simple_proxy.sh" "src/lib/ui.sh" "src/lib/validate.py"
     "src/lib/webui.sh"
     "src/conf/AnyTLS.sh" "src/conf/Reality.sh" "src/conf/TUIC.sh"
     "src/conf/Trojan.sh" "src/conf/VLESS.sh" "src/conf/XRevise.sh"
     "src/conf/Snell.sh" "src/conf/Mieru.sh" "src/conf/Sudoku.sh"
     "src/conf/all.sh" "src/conf/hysteria2.sh" "src/conf/nginx_apply.py"
-    "src/share/build_sub.py" "src/share/share.sh" "src/share/share_client.py" "src/share/lan_config.py" "src/share/lan_server.py"
+    "src/share/build_sub.py" "src/share/link_check.py" "src/share/share.sh" "src/share/share_client.py" "src/share/lan_config.py" "src/share/lan_server.py"
     "src/core_install.sh" "src/server.sh" "src/client.sh"
+    "src/VERSION"
+    # 仓库根的分发文件 (装在安装根, 不在 src/ 下) —— 见 _fetch_kctl
+    "kctl.sh"
 )
 
 fetch_repo() {  # 把面板需要的文件拉到本地
@@ -350,6 +422,16 @@ fetch_repo() {  # 把面板需要的文件拉到本地
         chmod +x "$base/src/core_install.sh" 2>/dev/null
         [[ -f "$base/src/server.sh" ]] && chmod +x "$base/src/server.sh" 2>/dev/null
         [[ -f "$base/src/client.sh" ]] && chmod +x "$base/src/client.sh" 2>/dev/null
+        # 整包只负责把仓库根的 kctl.sh 放到 .kctl.sh.staged, 落地必须原子
+        # (整包解出来的是安装根, 直接 cp 覆盖会留半截文件)。
+        if [[ -f "$base/.$KCTL_FILE.staged" ]]; then
+            _kctl_install_from "$base/.$KCTL_FILE.staged" "$base" \
+                || warn "$KCTL_FILE 安装失败, 已安装的旧版本原样保留"
+            rm -f "$base/.$KCTL_FILE.staged"
+        else
+            # 旧版本的整包里没有 kctl.sh (或者包来自缓存镜像): 再按单文件试一次。
+            _fetch_kctl "$base" || true
+        fi
         ok "面板文件已就绪 ($base/src, 整包下载)"
         return 0
     fi
@@ -373,11 +455,16 @@ fetch_repo() {  # 把面板需要的文件拉到本地
 
     local f
     for f in "${files[@]}"; do
+        # kctl.sh 单独装: 它失败只 warn, 而且不能先删旧文件 (见 _fetch_kctl)
+        [[ "$f" == "$KCTL_FILE" ]] && continue
         fetch "$f" "$base/$f" || { err "下载失败: $f"; return 1; }
     done
     chmod +x "$base/src/core_install.sh" 2>/dev/null
     [[ -f "$base/src/server.sh" ]] && chmod +x "$base/src/server.sh" 2>/dev/null
     [[ -f "$base/src/client.sh" ]] && chmod +x "$base/src/client.sh" 2>/dev/null
+    # 清单里没有 kctl.sh 的旧仓库也要试一次: 装的是新 install.sh、源却是旧镜像
+    # (jsdelivr 带缓存) 时, 保留一条"能装就装上"的通道。
+    _fetch_kctl "$base" || true
     ok "面板文件已就绪 ($base/src, ${#files[@]} 个文件)"
 }
 
@@ -505,6 +592,10 @@ fetch_soft() {
     #   于是"内容有差异"被误判成"已是最新", 更新静默失效。
     if fetch_tarball "$tmp" && [[ -f "$tmp/src/manifest.txt" ]]; then
         cp -f "$tmp/src/manifest.txt" "$tmp/manifest.txt"
+        # 整包里的仓库根 kctl.sh 挪到 $tmp/kctl.sh —— auto_update 的逐个
+        # cmp 与落地都按"清单条目 --> $tmp/<条目>" 取值, 少了它就会被判成
+        # "kctl.sh 不存在" 而永远不更新 (同 manifest.txt 那个坑)。
+        [[ -f "$tmp/.$KCTL_FILE.staged" ]] && mv -f "$tmp/.$KCTL_FILE.staged" "$tmp/$KCTL_FILE"
         printf '%s\n' "$tmp"
         return 0
     fi
@@ -521,7 +612,16 @@ fetch_soft() {
 
     for f in "${files[@]}"; do
         mkdir -p "$tmp/$(dirname "$f")"
-        fetch "$f" "$tmp/$f" >/dev/null 2>&1 || { rm -rf "$tmp"; return 3; }
+        if ! fetch "$f" "$tmp/$f" >/dev/null 2>&1; then
+            # kctl.sh 是可选的: 拉不到就跳过这一个文件, 不要把整次更新判成失败
+            # (除此之外的面板文件仍然保持"缺一个就整体不更新"的老规矩)。
+            if [[ "$f" == "$KCTL_FILE" ]]; then
+                warn "$KCTL_FILE 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+                rm -f "$tmp/$f"
+                continue
+            fi
+            rm -rf "$tmp"; return 3
+        fi
         n=$((n+1))
     done
     printf '%s\n' "$tmp"
@@ -535,6 +635,8 @@ backup_scripts() {
     local b="$root/backup/scripts-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$b" 2>/dev/null || { printf ''; return 1; }
     cp -rf "$root/src" "$b/" 2>/dev/null
+    # kctl.sh 不在 src/ 下 —— 只备份 src 就等于"它永远不会被回滚"。
+    [[ -f "$root/$KCTL_FILE" ]] && cp -f "$root/$KCTL_FILE" "$b/" 2>/dev/null
     printf '%s' "$b"
 }
 
@@ -542,6 +644,9 @@ restore_scripts() {
     local b="$1" root="$2"
     [[ -n "$b" && -d "$b/src" ]] || return 1
     cp -rf "$b/src/." "$root/src/" 2>/dev/null || return 1
+    if [[ -f "$b/$KCTL_FILE" ]]; then
+        cp -f "$b/$KCTL_FILE" "$root/$KCTL_FILE" 2>/dev/null && chmod "$KCTL_MODE" "$root/$KCTL_FILE" 2>/dev/null
+    fi
     return 0
 }
 
@@ -553,6 +658,8 @@ scripts_sane() {
         [[ -f "$f" ]] || continue
         bash -n "$f" 2>/dev/null || return 1
     done
+    # kctl.sh 也是 bash 脚本, 同样要过闸 —— 它坏了 CLI 通道就整条不可用。
+    [[ -f "$root/$KCTL_FILE" ]] && { bash -n "$root/$KCTL_FILE" 2>/dev/null || return 1; }
     local py
     for py in "$root"/src/lib/*.py "$root"/src/conf/*.py "$root"/src/share/*.py; do
         [[ -f "$py" ]] || continue
@@ -620,6 +727,12 @@ auto_update() {
 
     cp -rf "$tmp/src/." "$root/src/" || { rm -rf "$tmp"; warn "覆盖失败, 已保留本地版本"; return 1; }
     chmod +x "$root"/src/*.sh "$root"/src/conf/*.sh "$root"/src/lib/*.sh 2>/dev/null
+    # kctl.sh 不在 src/ 下, 上面的 cp 覆盖不到它 —— 必须单独原子落地。
+    # 只有本次真的取到了才动它: 取不到就保留旧版本 (fetch_soft 已 warn)。
+    if [[ -f "$tmp/$KCTL_FILE" ]]; then
+        _kctl_install_from "$tmp/$KCTL_FILE" "$root" \
+            || warn "$KCTL_FILE 更新失败, 已安装的旧版本原样保留"
+    fi
     rm -rf "$tmp"
 
     if ! scripts_sane "$root"; then

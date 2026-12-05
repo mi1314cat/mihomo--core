@@ -139,6 +139,23 @@ core_do_uninstall() {
 
 # ---------- 面板脚本自更新 ----------
 
+# kctl.sh 的原子落地。它装在**安装根** (不在 src/ 下), 所以不能用上面那种
+# 挨个 `cp -f` 的写法:
+#   * 先下/暂存到同目录临时文件, 语法检查 + chmod 之后 `mv` —— 同目录 mv 是
+#     rename(2), 不会留下半截文件, 也不会出现"删了旧的、新的还没到位"的窗口;
+#   * 失败时**不碰**已存在的旧 kctl.sh (CLI 通道断掉比版本旧糟得多)。
+_m_kctl_install_from() {  # $1=源文件  $2=安装根
+    local src="$1" root="$2" tmp
+    [[ -f "$src" ]] || return 1
+    bash -n "$src" 2>/dev/null || { print_warn "kctl.sh 语法检查未通过, 保留旧版本"; return 1; }
+    mkdir -p "$root" 2>/dev/null || return 1
+    tmp="$root/.kctl.sh.new.$$"
+    cp -f "$src" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    chmod 755 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$root/kctl.sh" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
 # 从 GitHub 重新拉一遍面板文件。
 #
 # 不走 git: 现场安装的机器大多没有 .git (install.sh 是 curl 下来解包的),
@@ -185,6 +202,8 @@ core_update_scripts() {
             "src/conf/all.sh" "src/conf/XRevise.sh" "src/conf/nginx_apply.py"
             "src/share/share.sh" "src/share/share_client.py" "src/share/lan_config.py" "src/share/lan_server.py" "src/share/build_sub.py" "src/share/link_check.py"
             "src/core_install.sh" "src/server.sh" "src/client.sh" "src/VERSION"
+            # 仓库根的分发文件 (装在安装根, 不在 src/ 下) —— 与清单最后一条对应
+            "kctl.sh"
         )
     fi
 
@@ -206,6 +225,12 @@ core_update_scripts() {
             printf "\r  已拉取 $n/${#files[@]}" >&2
         else
             printf "\n" >&2
+            # kctl.sh 是可选的: 镜像上还没有它时不该把整次"更新脚本"判死,
+            # 否则老镜像上用户连面板文件都更不了 (它坏了只影响 CLI 通道)。
+            if [[ "$f" == "kctl.sh" ]]; then
+                print_warn "kctl.sh 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+                continue
+            fi
             print_error "下载失败: $f"
             print_error "面板未做任何修改"
             return 1
@@ -215,6 +240,12 @@ core_update_scripts() {
 
     # 全部下完才覆盖 —— 避免失败时面板变成半新半旧
     for f in "${files[@]}"; do
+        [[ -f "$tmp/$f" ]] || continue          # 只有 kctl.sh 可能走到这里 (见上)
+        # kctl.sh 装在安装根, 覆盖必须原子: 先临时文件 + mv, 失败保留旧版本。
+        if [[ "$f" == "kctl.sh" ]]; then
+            _m_kctl_install_from "$tmp/$f" "$root" || print_warn "kctl.sh 未更新, 保留旧版本"
+            continue
+        fi
         mkdir -p "$root/$(dirname "$f")"
         cp -f "$tmp/$f" "$root/$f" || { print_error "覆盖失败: $f"; return 1; }
     done
@@ -412,8 +443,10 @@ m_repo_mirrors() {   # 输出 install.sh 里同一条链, 一行一个 base
 # 实测: 逐个 7.7 秒, 整包 1 秒 (同一台机器、同一时间)。
 m_fetch_tarball() {  # <目标目录>  (成功返回 0, 解出 <dst>/src/...)
     local dst="$1" url tmp ex top
+    # 第一条允许用 TAR_SOURCE 覆盖 (自建镜像 / 可重复验证), 与 install.sh 同源;
+    # 不设时行为与原来完全一致。
     local -a tars=(
-        "https://codeload.github.com/mi1314cat/mihomo--core/tar.gz/refs/heads/main"
+        "${TAR_SOURCE:-https://codeload.github.com/mi1314cat/mihomo--core/tar.gz/refs/heads/main}"
         "https://ghproxy.net/https://github.com/mi1314cat/mihomo--core/archive/refs/heads/main.tar.gz"
         "https://gh-proxy.com/https://github.com/mi1314cat/mihomo--core/archive/refs/heads/main.tar.gz"
     )
@@ -427,6 +460,10 @@ m_fetch_tarball() {  # <目标目录>  (成功返回 0, 解出 <dst>/src/...)
                 if [[ -n "$top" && -f "$top/src/manifest.txt" ]]; then
                     mkdir -p "$dst"
                     cp -rf "$top/src/." "$dst/src/" 2>/dev/null
+                    # 仓库根的 kctl.sh (清单里的根目录条目) 也一起拿出来。
+                    # 这里的 $dst 恒为临时目录, 直接拷贝即可; 落地的原子性由
+                    # _m_kctl_install_from 负责。
+                    [[ -f "$top/kctl.sh" ]] && cp -f "$top/kctl.sh" "$dst/kctl.sh" 2>/dev/null
                     rm -rf "$ex" "$tmp"
                     return 0
                 fi
