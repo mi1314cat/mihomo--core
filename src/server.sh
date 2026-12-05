@@ -1429,11 +1429,61 @@ _ca_apply_to_existing() { # <改了什么, 显示用>
 }
 
 # 订阅是聚合产物, 单节点改了不重生成它就会与单节点对不上
+#
+# ★ 这个函数曾经是**三重**失效的死代码 (V-32), 只修其中一条都好不了:
+#   ① 路径: HERE=src ⇒ M_LIB=src/lib。原来判 $M_LIB/build_sub.py 与
+#      $M_LIB/share/build_sub.py —— 两个都不存在 (真身在 src/share/build_sub.py),
+#      判据恒假 → `|| return 0` 恒静默 no-op, 连一行日志都不打。
+#   ② 参数: build_sub.py 的 --out-dir 是 argparse required=True, 原来
+#      `python3 "$py"` 一个参数都不带 → 实测 EXIT=2。只修 ① 不修 ②,
+#      "静默 no-op" 就变成"每次都 [Warn] 订阅重新生成失败", 依然不生成。
+#   ③ 出口: 不带 -o 时 build_sub.py 把整份订阅写到 **stdout**
+#      (末尾 `if not args.output: sys.stdout.write(...)`), 文件一个字节不写
+#      而退出码是 0 —— 只看 $? 会得到"成功但什么都没生成"的假成功。
+#      聚合产物路径按 tests/verify_sub.py:6、tools/check_share_products.sh:76
+#      的既有约定取 out/sub_all.yaml。
+#
+# 调用形态对齐 src/share/share.sh 的既有用法: --out-dir 与 --conf-dir 一起给,
+# 带 --conf-dir 才会按 config.d/.managed.json 剔除"节点已删、产物还在"的
+# 陈旧条目 (否则订阅里会发出去一批连不上的节点)。
+# 失败不吞 stderr: build_sub.py 打出的 [ERR]/[拒收] 是唯一能定位问题的信息。
 _ca_regen_sub() {
-    [[ -f "$M_LIB/build_sub.py" || -f "$M_LIB/share/build_sub.py" ]] || return 0
-    local py="$M_LIB/build_sub.py"
-    [[ -f "$py" ]] || py="$M_LIB/share/build_sub.py"
-    python3 "$py" >/dev/null 2>&1 && print_ok "订阅已重新生成" || print_warn "订阅重新生成失败"
+    local py="$M_LIB/../share/build_sub.py"
+    local out="$SRV_OUT/sub_all.yaml"
+    if [[ ! -f "$py" ]]; then
+        print_warn "订阅未重新生成: 找不到 $py"
+        return 1
+    fi
+    local n_art
+    n_art=$(ls "$SRV_OUT"/*_client-*.yaml 2>/dev/null | wc -l | tr -d ' ')
+    if (( ${n_art:-0} == 0 )); then
+        # 没有产物就没有订阅可聚合 —— 这不是错误, 也不该凭空写一份空订阅
+        print_info "还没有客户端产物, 跳过订阅重生成"
+        return 0
+    fi
+    local log rc _l
+    log="$(mktemp "${TMPDIR:-/tmp}/m-sub-XXXXXX" 2>/dev/null)" || log=""
+    python3 "$py" --out-dir "$SRV_OUT" --conf-dir "$SRV_CONF" \
+        --tag all -o "$out" 2>"${log:-/dev/null}"
+    rc=$?
+    if (( rc == 0 )) && [[ -s "$out" ]]; then
+        # build_sub.py 的 [清理]/[拒收]/[WARN] 也要带出来: 它们说明"有产物没进
+        # 订阅"(陈旧节点、字段错位的坏产物), 静默吞掉正是本项目反复踩过的坑。
+        # 只有它自己的 [OK] 与下面这行重复, 过滤掉。
+        if [[ -n "$log" && -s "$log" ]]; then
+            while IFS= read -r _l; do print_info "  $_l"; done \
+                < <(grep -v '^\[OK\]' "$log")
+            rm -f "$log"
+        fi
+        print_ok "订阅已重新生成: $out"
+        return 0
+    fi
+    print_warn "订阅重新生成失败 (build_sub.py exit=$rc, 目标: $out)"
+    if [[ -n "$log" && -s "$log" ]]; then
+        while IFS= read -r _l; do print_info "  $_l"; done < <(tail -n 5 "$log")
+        rm -f "$log"
+    fi
+    return 1
 }
 
 _ca_pick_family() {
@@ -1618,15 +1668,24 @@ main_menu() {
 # 从未定义过 (git log -S 查过), 所以连报错都报不出个所以然。
 #
 # 现在按调用处的本意把子命令补齐 —— 调用点写的是对的, 缺的是这里。
+#
+# ★ 整段必须包在 BASH_SOURCE 守卫里 (V-33): 原来这里是**顶层** case,
+#   谁 source 本文件就会拿**调用方的** $1 去匹配, 落进 `*)` → 递归开一张
+#   服务端面板并抢走 stdin (实测 `source src/server.sh` 打印 59 行菜单)。
+#   与 src/client.sh 末尾的写法保持一致。仓库内没有 `source server.sh`
+#   的调用方, 只有独立进程 `bash src/server.sh init|uninstall`
+#   (src/lib/core_mgmt.sh:352/367) —— 那种情况下 $0 就是本文件, 行为不变。
 # =============================================================
-case "${1:-}" in
-    init)
-        # 建目录 + 用 merge.py 生成基础 config.yaml (配置生成的唯一真源)
-        ensure_dirs || exit 1
-        python3 "$M_LIB/merge.py" --conf "$SRV_CONF" >/dev/null 2>&1 || exit 1
-        exit 0 ;;
-    uninstall)
-        uninstall_service ;;
-    *)
-        main_menu "$@" ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-}" in
+        init)
+            # 建目录 + 用 merge.py 生成基础 config.yaml (配置生成的唯一真源)
+            ensure_dirs || exit 1
+            python3 "$M_LIB/merge.py" --conf "$SRV_CONF" >/dev/null 2>&1 || exit 1
+            exit 0 ;;
+        uninstall)
+            uninstall_service ;;
+        *)
+            main_menu "$@" ;;
+    esac
+fi
