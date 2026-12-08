@@ -1041,7 +1041,7 @@ EOF
     #   而 ECHConfig 正装在那条记录里。
     #
     #   证据链:
-    #     路由器 DNS (192.0.2.1 / fe80::1)  查 type 65 → 0 字节
+    #     路由器 DNS (192.168.1.1 / fe80::1)  查 type 65 → 0 字节
     #     1.1.1.1 / 223.5.5.5 (AliDNS)        查 type 65 → 有 ECHConfig
     #     mihomo 日志: [DNS] <域名> --> [] HTTPS   ← 空的, 静默失败
     #     同一批节点换成不带 #PROXY 的 DoH → ECH 立刻恢复

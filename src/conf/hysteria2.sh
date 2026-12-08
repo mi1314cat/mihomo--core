@@ -374,7 +374,7 @@ detect_public_ip() {
 
     local_ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | \
         while read -r ip; do
-            [[ "$ip" == 172.* || "$ip" == 10.* || "$ip" == 127.* || "$ip" == 192.0.2.* ]] || echo "$ip"
+            [[ "$ip" == 172.* || "$ip" == 10.* || "$ip" == 127.* || "$ip" == 192.168.* ]] || echo "$ip"
         done | awk 'NR==1')
     public_ip=$(m_server_ip)
     if [[ -n "$public_ip" && "$public_ip" != "$local_ip" ]]; then

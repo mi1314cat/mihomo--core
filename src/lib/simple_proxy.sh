@@ -39,7 +39,7 @@ simple_add_menu() {
     print_title "添加简易 HTTP/SOCKS 节点"
 
     echo >&2; ui_title "节点地址"
-    printf "  ${CYAN}主机${RESET} (127.0.0.1=本机, 192.0.2.x.x=局域网其它设备): " >&2
+    printf "  ${CYAN}主机${RESET} (127.0.0.1=本机, 192.168.x.x=局域网其它设备): " >&2
     read -r host; host=$(clean_input "$host")
     [[ -n "$host" ]] || { print_error "未输入主机"; return 1; }
 

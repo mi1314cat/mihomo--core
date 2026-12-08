@@ -591,7 +591,7 @@ use_geodata = has("GeoIP.dat") and has("GeoSite.dat")
 rules = ["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
          "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
          "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-         "IP-CIDR,192.0.2.0/16,DIRECT,no-resolve",
+         "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
          "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"]
 # 有哪份库就用哪份规则 —— 只有 geoip.metadb 时照样能用 GEOIP 规则
 if geosite_ok:
@@ -634,7 +634,7 @@ cfg = {
     # 通配才写 "*"; **具体 IP 必须原样写下去**。
     #
     # 原来是 `"*" if lan else bind` —— 而 lan 只判了"不等于 127.0.0.1", 于是
-    # 用户填 192.0.2.5 会被悄悄扩成 "*", 变成监听所有网卡。用户以为收窄了,
+    # 用户填 192.168.1.5 会被悄悄扩成 "*", 变成监听所有网卡。用户以为收窄了,
     # 实际放宽了 —— 安全语义反了, 而且界面上完全看不出来。
     "bind-address": "*" if bind in ("0.0.0.0", "::", "*") else bind,
     "mode": "rule",
@@ -2106,7 +2106,7 @@ set_bind() {
     printf "  当前: %s  →  %s\n\n" "$BIND_ADDR" "$(_show_bind_hint)" >&2
     printf "  ${YELLOW}0.0.0.0${RESET}    = 局域网其他设备也能用 (默认)\n" >&2
     printf "  ${YELLOW}127.0.0.1${RESET}  = 只有本机能用 (更安全)\n" >&2
-    printf "  也可以直接填本机某个 IP, 例如 192.0.2.10 —— 那样只在该网卡上监听\n\n" >&2
+    printf "  也可以直接填本机某个 IP, 例如 192.168.1.10 —— 那样只在该网卡上监听\n\n" >&2
     printf "  ${DIM}控制面板在非回环地址上监听时, 密钥是必需的 (已自动生成)${RESET}\n" >&2
     printf "  新地址 [回车取消]: " >&2
     local nb; read -r nb || return 0
