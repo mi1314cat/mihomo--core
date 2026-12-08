@@ -787,6 +787,17 @@ if [[ "$_SKIP_CORE" -eq 0 ]]; then
 fi
 
 # ---------- systemd ----------
+# mihomo 只允许读 `-d` 目录内的证书；证书放在别处（面板证书库、/etc/letsencrypt 等）
+# 时 listener 会在启动时静默失败：`path is not subpath of home directory or SAFE_PATHS`，
+# 端口从此不监听，而 `mihomo -t` 完全不报。这里把本机可能用到的证书目录一次性放行，
+# 并允许用 MIHOMO_SAFE_PATHS 覆盖（冒号分隔；分号不生效，实测过）。
+_safe_paths="${MIHOMO_SAFE_PATHS:-}"
+if [[ -z "$_safe_paths" ]]; then
+    _safe_paths="$INSTALL_DIR/conf"
+    for _c in /var/lib/proxy-control-center/certs /var/lib/pcc-client/certs; do
+        [[ -d "$_c" ]] && _safe_paths="$_safe_paths:$_c"
+    done
+fi
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Mihomo Service
@@ -797,6 +808,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=$INSTALL_DIR/mihomo -d $INSTALL_DIR/conf
 WorkingDirectory=$INSTALL_DIR
+Environment=SAFE_PATHS=$_safe_paths
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
