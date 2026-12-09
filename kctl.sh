@@ -19,6 +19,7 @@
 #   kctl.sh server node remove --name <片段名|tag> [--timeout S] [--json]
 #   kctl.sh server node export [--name <片段名|listener 名>] [--json]
 #   kctl.sh server config validate [--json]
+#   kctl.sh server upgrade [--to <ver>] [--dry-run] [--status] [--json]
 #   kctl.sh service status|start|stop|restart [--json]
 #
 # --json 语义（V-35 修：此前这里解析了 flag 却**什么都不做**，属空操作）：
@@ -1650,6 +1651,723 @@ PY
 )" "ok"
 }
 
+# ------------------------------------------------------------------ server upgrade
+# 契约：handoff/design-2026-12-09/UPGRADE-CONTRACT.md
+#
+# 用户原话：「更新内核导致无法运行 → 自动回退 → 明确告诉我是更新导致的 →
+# 有日志 → Web 能看到」。所以这条命令的价值不在"换个二进制"，而在
+# **换完之后敢说一句真话**：
+#   1. 先备份三件套（mihomo 二进制 + conf/（含 config.d、证书）+ systemd 单元），
+#      备份不成立就一步都不动（fail-closed）—— 没有回滚点的升级是赌博；
+#   2. 升级**不另造链路**，直接跑仓库既有的安装器 src/core_install.sh
+#      （面板「内核管理 → 更新内核」用的同一个入口：镜像链 / sha256 / 架构自检 /
+#      它自己的 mihomo.bak 回滚都在里面）。没有这个入口就 UNSUPPORTED(3)，
+#      不假装能升；
+#   3. 验证只看**真实状态**：systemctl is-active + `mihomo -t -d conf` +
+#      **该有的 listener 端口是否真的在听**。最后一项是本命令存在的理由：
+#      core_install.sh 重启后只查 is-active，而 mihomo 的真实故障里最常见的是
+#      "进程活着（active）、端口一个都没 bind"（SAFE_PATHS 挡证书、geo 库缺失
+#      卡在启动阶段…），它会被判成成功。这里用配置里的 listeners 端口集合反查，
+#      端口不在听 = 升级失败；
+#   4. 失败 → 还原三件套 → 重启 → 再验一次；两次结果都写进 journal。
+#
+# 退出码按契约：0 成功 / 1 INTERNAL（含 ROLLED_BACK、ROLLBACK_FAILED）/
+# 2 INVALID_ARGUMENT / 3 UNSUPPORTED（无升级入口/非 systemd 形态）/
+# 7 DEPENDENCY_MISSING（安装器失败且内核未被改动，多是下载/校验失败）。
+#
+# 说明：本命令只跑**已有**入口，不实现下载/校验/配置合并；也因此它不会
+# 修改 src/ 下的任何脚本。备份、journal、systemctl 都用绝对路径，
+# 由下面的局部变量（BIN / CONF / INSTALLER / UNIT / JOURNAL）统一持有。
+UPGRADE_JOURNAL_NAME="upgrade-history.jsonl"
+UPGRADE_KEEP=50          # 契约：journal 只保留最近 50 条，永不清空
+
+# 从二进制自报版本里取 vX.Y.Z，去掉 v 前缀（契约里 from/to 形如 26.11.9）。
+_upgrade_version_of() {  # $1=二进制 → stdout 版本；取不到返回 1
+  local bin="$1" out
+  [[ -x "$bin" ]] || return 1
+  out="$(timeout 15 "$bin" -v 2>/dev/null | awk 'NR==1')" || return 1
+  out="$(printf '%s' "$out" | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | awk 'NR==1')"
+  [[ -n "$out" ]] || return 1
+  printf '%s' "${out#v}"
+}
+
+_upgrade_norm_ver() {  # $1=用户输入 → stdout 规范化版本；非法返回 1
+  local v="${1#v}"
+  v="$(printf '%s' "$v" | tr -d ' \t\r\n')"
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s' "$v"
+}
+
+_upgrade_ver_gt() {  # a 比 b 新 → 0（版本号只认 X.Y.Z，不猜）
+  local a="${1#v}" b="${2#v}"
+  [[ "$a" == "$b" ]] && return 1
+  [[ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" == "$a" ]]
+}
+
+# 远端最新版本：**复用仓库既有的查询实现**（src/lib/core_mgmt.sh 的
+# core_latest_tag，三级兜底 API → 镜像 → git ls-remote），不在 kctl 里再写
+# 一份 —— "两处必须一致但没有机制保证"正是本项目最主要的缺陷来源。
+# 用独立 bash 进程 source，避免把面板的全局变量拖进 CLI 进程。
+_upgrade_latest_tag() {
+  local lib="$ROOT/src/lib/core_mgmt.sh" t
+  [[ -f "$lib" ]] || return 1
+  t="$(timeout 60 bash -c 'source "$1" >/dev/null 2>&1; core_latest_tag' _ "$lib" 2>/dev/null)" || return 1
+  t="${t//[$'\r\n']/}"
+  [[ -n "$t" ]] || return 1
+  printf '%s' "$t"
+}
+
+# 备份三件套 + 自校验。返回 0 才算"有回滚点"。
+# ★ 用 `cp -a "$CONF/."`（覆盖式）而不是 `mv`/`rm -rf`：备份只是复制一份，
+#   原目录必须原样在场 —— 备份失败时服务还得照常跑。
+_upgrade_backup() {  # $1=备份目录
+  local d="$1" sum_src sum_bak
+  mkdir -p "$d/conf" || return 1
+  cp -f "$BIN" "$d/mihomo" || return 1
+  chmod +x "$d/mihomo" 2>/dev/null || return 1
+  cp -a "$CONF/." "$d/conf/" || return 1
+  cp -f "$UNIT_PATH" "$d/$UNIT" || return 1
+  # 自校验：备份必须**真的能回滚**，不是"目录建出来了就算过"。
+  [[ -x "$d/mihomo" ]] || return 1
+  [[ -s "$d/$UNIT" ]] || return 1
+  [[ -f "$d/conf/config.yaml" ]] || return 1
+  sum_src="$(sha256sum "$BIN" 2>/dev/null | awk '{print $1}')"
+  sum_bak="$(sha256sum "$d/mihomo" 2>/dev/null | awk '{print $1}')"
+  [[ -n "$sum_src" && "$sum_src" == "$sum_bak" ]] || return 1
+  return 0
+}
+
+# 升级：走已有安装器。MIHOMO_SKIP_IF_PRESENT=0 是安装器自己的"无条件重装"开关
+# （默认见到可用内核就短路跳过，那对"升级"是错的）；MIHOMO_FORCE_TAG 锁版本。
+# 其余环境变量（MIHOMO_LOCAL_BIN / 代理 / 镜像覆盖）原样透传 —— 升级路径和
+# 面板"更新内核"必须是同一条，包括手动上传内核的那条。
+_upgrade_install() {  # $1=to（可空）$2=日志文件 → 安装器退出码
+  local to="$1" logf="$2" tmo="${KCTL_UPGRADE_TIMEOUT:-900}"
+  [[ "$tmo" =~ ^[0-9]+$ && "$tmo" -gt 0 ]] || tmo=900
+  ( cd "$ROOT" || exit 1
+    MIHOMO_SKIP_IF_PRESENT=0 \
+    MIHOMO_FORCE_TAG="$to" \
+    INSTALL_DIR="$ROOT" SERVICE_NAME="mihomo" ROLE=server \
+      timeout "$tmo" bash "$INSTALLER" ) >"$logf" 2>&1
+}
+
+# 把端口表读成"哪些端口在听"。
+#   ① ss -H -ltnu   ：正常机器首选（netlink，TCP LISTEN + UDP UNCONN 都能看）
+#   ② /proc/net/*   ：没有 ss / netlink 被禁时兜底（有表头才算可用 ——
+#                      容器里 /proc/net/tcp 可能是 0 字节，那是"被屏蔽"不是"没在听"）
+#   ③ TCP connect   ：两者都不可用时的下限（UDP 探不了，data.probe 里如实标注）
+# ①/② 任一可用时以它为准；都不可用才退回 ③。
+_upgrade_ports() {  # $1=conf 绝对路径 → stdout JSON
+  python3 - "$1" <<'PY'
+import json, os, re, socket, subprocess, sys
+conf = sys.argv[1]
+
+# ---------- 期望端口：conf/config.yaml 里的 listeners ----------
+expected = {}          # port -> {"name","type","listen"}
+err = None
+try:
+    import yaml
+    docs = list(yaml.safe_load_all(open(os.path.join(conf, "config.yaml"),
+                                        encoding="utf-8", errors="replace")))
+except Exception as e:      # 没有 PyYAML / YAML 坏了：端口集合算不出来，如实报
+    docs, err = [], "parse: %s" % e
+
+
+def add_port(v, ln, acc):
+    if isinstance(v, bool) or v is None:
+        return
+    if isinstance(v, int):
+        acc.add(v); return
+    if isinstance(v, str):
+        s = v.strip()
+        if s.isdigit():
+            acc.add(int(s)); return
+        m = re.match(r'^(\d+)\s*-\s*(\d+)$', s)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if 0 <= a <= b and b - a <= 256:
+                acc.update(range(a, b + 1))
+        return
+    if isinstance(v, list):
+        for x in v:
+            add_port(x, ln, acc)
+
+
+for d in docs:
+    if not isinstance(d, dict):
+        continue
+    for ln in (d.get("listeners") or []):
+        if not isinstance(ln, dict):
+            continue
+        acc = set()
+        add_port(ln.get("port"), ln, acc)
+        for p in acc:
+            expected[p] = {"name": ln.get("name"), "type": ln.get("type"),
+                           "listen": ln.get("listen")}
+
+# ---------- 内核里的监听端口集合 ----------
+def from_ss():
+    try:
+        r = subprocess.run(["ss", "-H", "-ltnu"], capture_output=True,
+                           text=True, timeout=8)
+    except Exception:
+        return None
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    if not lines:
+        return None            # 空输出既可能是"没有监听"也可能是 netlink 坏了
+    ports = set()
+    for line in lines:
+        for tok in line.split():
+            m = re.match(r'^(?:\[[0-9a-fA-F:]+\]|[0-9a-fA-F:.*%]+):(\d+)$', tok)
+            if m:
+                ports.add(int(m.group(1)))
+                break           # 第一个是 Local Address:Port，后面是 Peer
+    return ports
+
+
+def from_proc():
+    ports, got = set(), False
+    for name in ("tcp", "tcp6", "udp", "udp6"):
+        p = "/proc/net/" + name
+        try:
+            lines = open(p).read().splitlines()
+        except Exception:
+            continue
+        if not lines:
+            continue            # 0 字节 = 被屏蔽，不能当成"没有监听"
+        got = True
+        for line in lines[1:]:
+            f = line.split()
+            if len(f) < 4:
+                continue
+            if name.startswith("tcp") and f[3] != "0A":   # 0A = LISTEN
+                continue
+            try:
+                ports.add(int(f[1].rsplit(":", 1)[1], 16))
+            except Exception:
+                pass
+    return ports if got else None
+
+
+def tcp_probe(port, listen):
+    cands = []
+    for a in (listen, "127.0.0.1"):
+        if not a:
+            continue
+        a = str(a).strip("[]")
+        if a in ("0.0.0.0", "::", "*", ""):
+            a = "::1" if (listen and ":" in str(listen)) else "127.0.0.1"
+        if a not in cands:
+            cands.append(a)
+    for a in cands:
+        try:
+            s = socket.socket(socket.AF_INET6 if ":" in a else socket.AF_INET,
+                              socket.SOCK_STREAM)
+            s.settimeout(0.6)
+            s.connect((a, port))
+            s.close()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+table, method = from_ss(), "ss"
+if table is None:
+    table, method = from_proc(), "proc"
+if table is None:
+    table, method = None, "connect"
+
+expected_ports = sorted(expected)
+if table is not None:
+    listening = set(expected_ports) & table
+    missing = [p for p in expected_ports if p not in table]
+else:
+    listening = {p for p in expected_ports if tcp_probe(p, expected[p]["listen"])}
+    missing = [p for p in expected_ports if p not in listening]
+
+print(json.dumps({
+    "probe": method,
+    "expected_ports": expected_ports,
+    "expected_count": len(expected_ports),
+    "listening_ports": sorted(listening),
+    "missing_ports": missing,
+    "ports_error": err,
+}, ensure_ascii=False))
+PY
+}
+
+# 真实状态验证：unit 是否 active + 内核能否加载配置 + 该有的端口是否在听。
+# 三项独立取，任何一项拿不到都当 false（fail-closed）—— 宁可多回滚一次，
+# 也不能把"没验证到"说成"没问题"。
+_upgrade_verify() {  # $1=bin $2=conf 绝对路径 $3=unit → stdout JSON
+  local bin="$1" conf="$2" unit="$3"
+  local state crc=0 out tail20 vout
+  state="$(timeout 15 systemctl is-active "$unit" 2>/dev/null | awk 'NR==1')"
+  [[ -n "$state" ]] || state="unknown"
+  out="$(timeout "${KCTL_UPGRADE_CHECK_TIMEOUT:-60}" "$bin" -t -d "$conf" 2>&1)"; crc=$?
+  tail20="$(printf '%s' "$out" | tail -n 20)"
+  vout="$(_upgrade_ports "$conf" 2>/dev/null)" || vout=""
+  [[ -n "$vout" ]] || vout="{\"probe\":\"none\",\"expected_ports\":[],\"missing_ports\":[],\"ports_error\":\"port probe failed\"}"
+  KCTL_UP_TAIL="$tail20" python3 - "$unit" "$state" "$crc" "$vout" <<'PY'
+import json, os, sys
+unit, state, crc, vout = sys.argv[1:5]
+try:
+    crc = int(crc)          # 从 argv 进来自始至终是字符串，直接比 0 会恒为 False
+except Exception:
+    crc = -1
+try:
+    ports = json.loads(vout)
+except Exception:
+    ports = {"probe": "none", "expected_ports": [], "missing_ports": [],
+             "ports_error": "port probe failed"}
+exp = ports.get("expected_ports") or []
+miss = ports.get("missing_ports") or []
+# 期望端口为空 = 这台机子上没有 listener 可验（例如还没建节点）：
+# 此时"端口在听"无意义，记为 True 但在 data 里带 expected_count:0，
+# 不让空配置把每次升级都判成失败。
+# 期望端口为空有两种：① 配置本来就没有 listener（合法，不去判它）；
+# ② 配置解析不了（缺 PyYAML / YAML 坏）—— 后者是"没验证到"，不能当通过。
+port_ok = (not miss) if exp else (True if not ports.get("ports_error") else False)
+print(json.dumps({
+    "unit_active": state == "active",
+    "config_valid": crc == 0,
+    "port_listening": port_ok,
+    "config_rc": crc,
+    "unit_state": state,
+    "config_tail": os.environ.get("KCTL_UP_TAIL", "")[-1200:],
+    "probe": ports.get("probe"),
+    "expected_ports": exp,
+    "expected_count": len(exp),
+    "missing_ports": miss,
+    "ports_error": ports.get("ports_error"),
+}, ensure_ascii=False))
+PY
+}
+
+# 把 verify JSON 摊平成 4 个 bash 变量（后面的 message 要用它写"哪项没过"）。
+_upgrade_verify_flat() {  # stdin=verify JSON；stdout: "active port valid missing"
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("%s %s %s %s" % (
+    "true" if d.get("unit_active") else "false",
+    "true" if d.get("port_listening") else "false",
+    "true" if d.get("config_valid") else "false",
+    ",".join(str(p) for p in (d.get("missing_ports") or [])) or "-"))
+'
+}
+
+_upgrade_ok() {  # $1=verify JSON → 三项全过
+  local flat
+  flat="$(printf '%s' "$1" | _upgrade_verify_flat)" || return 1
+  [[ "$flat" == "true true true "* ]]
+}
+
+# 人话版失败判据（写进 message 的"哪项没过"）。
+_upgrade_fail_desc() {  # $1=verify JSON
+  printf '%s' "$1" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+why = []
+if not d.get("unit_active"):
+    why.append("unit 未运行 (systemctl is-active=%s)" % (d.get("unit_state") or "unknown"))
+if not d.get("config_valid"):
+    why.append("mihomo -t 配置检查未通过 (rc=%s)" % d.get("config_rc"))
+if not d.get("port_listening"):
+    miss = ", ".join(str(p) for p in (d.get("missing_ports") or []))
+    why.append("listener 端口未在监听 (%s)" % (("缺 " + miss) if miss else "探针报告为未监听"))
+print("；".join(why) if why else "未知")
+'
+}
+
+# 回滚：二进制用同目录 mv（rename(2)）落地 —— 不留半截文件；conf 用覆盖式
+# 复制（不删 config.d/证书，节点与证书原地不动，符合契约"不删用户数据"）；
+# 单元文件还原后 daemon-reload 再 restart。
+_upgrade_rollback() {  # $1=备份目录
+  local d="$1" tmp="$ROOT/.mihomo.rb.$$"
+  timeout 30 systemctl stop "$UNIT" >/dev/null 2>&1 || true
+  cp -f "$d/mihomo" "$tmp" && chmod +x "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$BIN" || { rm -f "$tmp"; return 1; }
+  cp -a "$d/conf/." "$CONF/" || return 1
+  cp -f "$d/$UNIT" "$UNIT_PATH" || return 1
+  timeout 30 systemctl daemon-reload >/dev/null 2>&1 || true
+  timeout 60 systemctl restart "$UNIT" >/dev/null 2>&1 || true
+  return 0
+}
+
+# 每次尝试一行（追加写），超 50 条滚动丢最旧。写入用 python：路径里有空格/
+# 引号也不会拼坏 JSON，且 timestamp 用整数 epoch（与契约示例一致）。
+_upgrade_log() {  # $1=from $2=to $3=state $4=cause $5=verify_json $6=backup $7=actor
+  mkdir -p "$(dirname "$JOURNAL")" 2>/dev/null || true
+  python3 - "$JOURNAL" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$UPGRADE_KEEP" <<'PY'
+import json, os, sys, time
+path, frm, to, state, cause, verify, backup, actor, keep = sys.argv[1:10]
+try:
+    verify_obj = json.loads(verify) if verify else {}
+except Exception:
+    verify_obj = {}
+rec = {"ts": int(time.time()), "from": frm, "to": to, "state": state,
+       "cause": cause, "verify": verify_obj, "backup": backup, "actor": actor}
+try:
+    lines = [l for l in open(path, encoding="utf-8", errors="replace").read().splitlines()
+             if l.strip()]
+except FileNotFoundError:
+    lines = []
+lines.append(json.dumps(rec, ensure_ascii=False))
+lines = lines[-int(keep):] if int(keep) > 0 else lines
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+os.replace(tmp, path)
+PY
+}
+
+# 统一的 data 构造（避免手拼 JSON：路径里带引号/反斜杠时手拼必坏）。
+_upgrade_data() {  # from to state backup verify_json steps extra_json verify_after_json rolled_back_to
+  python3 - "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}" "${8:-}" "${9:-}" \
+           "$JOURNAL" <<'PY'
+import json, sys
+(frm, to, state, backup, verify, steps, extra, vafter, rb, journal) = sys.argv[1:11]
+def _j(s):
+    try:
+        return json.loads(s) if s else None
+    except Exception:
+        return None
+d = {"kernel": "mihomo", "from": frm, "to": to or None, "state": state,
+     "backup": backup or None,
+     "steps": [s for s in (steps or "").split(",") if s],
+     "verify": _j(verify) or {},
+     "journal": journal}
+if vafter:
+    d["verify_after_rollback"] = _j(vafter)
+if rb:
+    d["rolled_back_to"] = rb
+e = _j(extra)
+if isinstance(e, dict):
+    d.update(e)
+print(json.dumps(d, ensure_ascii=False))
+PY
+}
+
+# --status：只读 journal + 当前版本，绝不执行升级（面板用它显示"上次升级怎么了"）。
+_upgrade_status() {
+  ROLE=server
+  local cur=""
+  cur="$(_upgrade_version_of "$ROOT/mihomo" 2>/dev/null || true)"
+  if [[ -z "$cur" && ! -s "$JOURNAL" ]]; then
+    _json_fail UNSUPPORTED "未安装服务端内核（$ROOT/mihomo 不存在或不可执行），也没有升级日志" \
+      "{\"kernel\":\"mihomo\",\"root\":\"$ROOT\"}" 3
+  fi
+  local out
+  out="$(python3 - "$JOURNAL" "$cur" <<'PY'
+import json, sys
+path, cur = sys.argv[1], sys.argv[2]
+hist, corrupt = [], 0
+try:
+    for line in open(path, encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            corrupt += 1
+            continue
+        if isinstance(obj, dict):
+            hist.append(obj)
+except FileNotFoundError:
+    pass
+print(json.dumps({
+    "kernel": "mihomo",
+    "current": cur or None,
+    "last": hist[-1] if hist else None,
+    "history": hist[-20:],          # 契约：最近 20 条给人看
+    "history_count": len(hist),
+    "corrupt_lines": corrupt,
+    "journal": path,
+}, ensure_ascii=False))
+PY
+)"
+  [[ -n "$out" ]] || _json_fail INTERNAL "读取升级日志失败: $JOURNAL" "null" 1
+  emit "$out" "ok"
+}
+
+cmd_server_upgrade() {
+  local to_arg="" dry=0 do_status=0
+  while (( $# )); do
+    case "$1" in
+      --to)       _need_value --to "$#" "${2:-}"; to_arg="$2"; shift 2 ;;
+      --dry-run)  dry=1; shift ;;
+      --status)   do_status=1; shift ;;
+      *) _json_fail INVALID_ARGUMENT \
+           "未知参数: $1（用法: server upgrade [--to <ver>] [--dry-run] [--status]）" "null" 2 ;;
+    esac
+  done
+  [[ $dry -eq 1 && $do_status -eq 1 ]] && _json_fail INVALID_ARGUMENT \
+    "--dry-run 与 --status 不能同时用（前者预演升级，后者只读日志）" "null" 2
+
+  ROLE=server
+  # ---- 路径（局部变量；下面各 _upgrade_* 辅助函数靠动态作用域读它们） ----
+  local BIN="$ROOT/mihomo"
+  local CONF="$ROOT/conf"
+  local INSTALLER="$ROOT/src/core_install.sh"
+  local UNIT="mihomo.service"
+  local UNIT_PATH="/etc/systemd/system/$UNIT"
+  local JOURNAL="$ROOT/$UPGRADE_JOURNAL_NAME"
+  local ACTOR="${KCTL_ACTOR:-cli}"
+  local SETTLE="${KCTL_UPGRADE_SETTLE:-2}"
+  [[ "$SETTLE" =~ ^[0-9]+([.][0-9]+)?$ ]] || SETTLE=2
+
+  if [[ $do_status -eq 1 ]]; then _upgrade_status; return 0; fi
+
+  # ---- 目标版本 ----
+  local to=""
+  if [[ -n "$to_arg" ]]; then
+    if ! to="$(_upgrade_norm_ver "$to_arg")"; then
+      _json_fail INVALID_ARGUMENT \
+        "版本号格式不支持: $to_arg（要 vX.Y.Z 或 X.Y.Z，例如 v1.19.34）" "null" 2
+    fi
+  fi
+  # 手动上传内核的那条路：目标版本 = 那个文件自报的版本，不必联网。
+  if [[ -z "$to" && -n "${MIHOMO_LOCAL_BIN:-}" ]]; then
+    to="$(_upgrade_version_of "$MIHOMO_LOCAL_BIN" 2>/dev/null || true)"
+  fi
+  local to_src="latest"
+  if [[ -n "$to_arg" ]]; then to_src="arg"
+  elif [[ -n "${MIHOMO_LOCAL_BIN:-}" ]]; then to_src="local_bin"; fi
+
+  # ---- 升级前置：缺一项就不动手（fail-closed），把缺什么一次说清 ----
+  local from="" missing=()
+  from="$(_upgrade_version_of "$BIN" 2>/dev/null || true)"
+  [[ -f "$INSTALLER" ]] || missing+=("升级入口 $INSTALLER")
+  if [[ ! -e "$BIN" ]]; then
+    missing+=("内核二进制 $BIN")
+  elif [[ -z "$from" ]]; then
+    missing+=("可执行的内核（$BIN -v 无输出：架构不对或文件损坏）")
+  fi
+  [[ -f "$CONF/config.yaml" ]] || missing+=("配置文件 $CONF/config.yaml")
+  [[ -f "$UNIT_PATH" ]] || missing+=("systemd 单元 $UNIT_PATH")
+  command -v systemctl >/dev/null 2>&1 || missing+=("systemctl")
+  command -v sha256sum >/dev/null 2>&1 || missing+=("sha256sum")
+
+  local miss_json
+  miss_json="$(printf '%s\n' "${missing[@]+"${missing[@]}"}" \
+    | python3 -c 'import json,sys; print(json.dumps([l for l in sys.stdin.read().splitlines() if l], ensure_ascii=False))')"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    local miss_txt; miss_txt="$(printf '%s' "$miss_json" | python3 -c 'import json,sys; print("、".join(json.load(sys.stdin)))')"
+    _json_fail UNSUPPORTED \
+      "无法安全升级，缺少：$miss_txt。升级需要「仓库安装器 + 可执行内核 + conf/config.yaml + systemd 单元」四件齐备，否则既不能升级也不能回滚" \
+      "$(printf '{"kernel":"mihomo","root":"%s","installer":"%s","missing":%s,"from":"%s"}' \
+          "$ROOT" "$INSTALLER" "$miss_json" "${from:-}")" 3
+  fi
+
+  # 安装器只会装 MIHOMO_LOCAL_BIN 指的那份文件；它和 --to 指的不是同一个版本时
+  # 无论装成哪个都对不上 —— 早失败，别在装完之后把它演成"升级导致故障"。
+  if [[ -n "$to_arg" && -n "${MIHOMO_LOCAL_BIN:-}" ]]; then
+    local lb_ver; lb_ver="$(_upgrade_version_of "$MIHOMO_LOCAL_BIN" 2>/dev/null || true)"
+    if [[ -n "$lb_ver" && "$lb_ver" != "$to" ]]; then
+      _json_fail INVALID_ARGUMENT \
+        "MIHOMO_LOCAL_BIN 自带版本 $lb_ver，与 --to $to 不一致：安装器只会装那份文件。请去掉 --to（按文件版本升），或换成本目标版本的内核文件" \
+        "$(printf '{"kernel":"mihomo","from":"%s","to":"%s","local_bin_version":"%s"}' "${from:-}" "$to" "$lb_ver")" 2
+    fi
+  fi
+
+  # ---- 查远端最新（--to / MIHOMO_LOCAL_BIN 都不用时才需要联网） ----
+  # 指定了本地内核文件时**不联网**：安装器只会装那份文件，查 tag 没有意义，
+  # 而且会把"离线机器 + 手动上传内核"这条最可靠的升级路堵死。
+  if [[ -z "$to" && -z "${MIHOMO_LOCAL_BIN:-}" ]]; then
+    to="$(_upgrade_latest_tag 2>/dev/null || true)"
+    if [[ -z "$to" ]]; then
+      if [[ $dry -eq 1 ]]; then
+        emit "$(_upgrade_data "$from" "" "ok" "" "{}" "" \
+                 '{"dry_run":true,"can_upgrade":false,"reason":"查不到远端最新版本（GitHub API / 镜像 / git ls-remote 均不可达）；可改用 --to <ver> 或 MIHOMO_LOCAL_BIN"}')" "dry-run"
+        return 0
+      fi
+      _json_fail DEPENDENCY_MISSING \
+        "查不到远端最新版本（GitHub API / 镜像 / git ls-remote 均不可达）。可以：1) 用 --to <ver> 指定版本；2) 用 MIHOMO_LOCAL_BIN=<文件> 指定本机已有的内核；3) 开通能访问 GitHub 的网络后重试" \
+        "$(printf '{"kernel":"mihomo","from":"%s","to":null,"root":"%s"}' "$from" "$ROOT")" 7
+    fi
+  fi
+  local to_norm; to_norm="$(_upgrade_norm_ver "$to" 2>/dev/null || true)"
+  [[ -n "$to_norm" ]] && to="$to_norm"
+
+  local can_upgrade="false"
+  [[ "$to" != "$from" ]] && can_upgrade="true"
+
+  # ---- --dry-run：只报告，不备份、不动任何文件 ----
+  if [[ $dry -eq 1 ]]; then
+    local reason="" direction="same"
+    if [[ -z "$to" ]]; then
+      direction="unknown"
+      reason="目标版本由 MIHOMO_LOCAL_BIN 指定，安装前无法预读（装完以文件自报版本为准）"
+    elif [[ "$can_upgrade" == "false" ]]; then
+      reason="当前已是目标版本 $from，无需升级"
+    elif _upgrade_ver_gt "$from" "$to"; then
+      direction="downgrade"      # 显式 --to 旧版本是允许的（回到已知能跑的版本）
+    else
+      direction="upgrade"
+    fi
+    local extra
+    extra="$(python3 - "$can_upgrade" "$reason" "$UNIT" "$UNIT_PATH" "$INSTALLER" "$JOURNAL" "$direction" "$to_src" <<'PY'
+import json, sys
+can, reason, unit, unit_path, installer, journal, direction, src = sys.argv[1:9]
+d = {"dry_run": True, "can_upgrade": can == "true", "direction": direction,
+     "target_source": src, "unit": unit, "unit_path": unit_path,
+     "will_restart": [unit], "installer": installer, "journal": journal}
+if reason:
+    d["reason"] = reason
+d["backup_root"] = journal.rsplit("/", 1)[0] + "/backup"
+print(json.dumps(d, ensure_ascii=False))
+PY
+)"
+    emit "$(_upgrade_data "$from" "$to" "ok" "" "{}" "" "$extra")" "dry-run"
+    return 0
+  fi
+
+  # ---- 已是最新：明确回一句，不写 journal（没发生升级，不能污染证据链） ----
+  if [[ "$can_upgrade" == "false" ]]; then
+    emit "$(_upgrade_data "$from" "$to" "ok" "" "{}" "" \
+             '{"changed":false,"reason":"already_latest"}')" "already latest ($from)"
+    return 0
+  fi
+
+  local bak="$ROOT/backup/upgrade-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$ROOT/backup" 2>/dev/null || _json_fail INTERNAL "无法创建备份根目录 $ROOT/backup" "null" 1
+  [[ -e "$bak" ]] && bak="$bak-$$"
+
+  # ---- 步骤 1: 备份（失败即放弃，一步都不动） ----
+  if ! _upgrade_backup "$bak"; then
+    rm -rf "$bak" 2>/dev/null || true
+    _json_fail INTERNAL \
+      "备份失败，已放弃升级（内核/配置/单元均未改动，服务未重启）。检查磁盘空间与 $ROOT/backup 写权限" \
+      "$(_upgrade_data "$from" "$to" "failed" "" "{}" "backup" '{"cause":"backup"}')" 1
+  fi
+  python3 - "$bak" "$ROOT" "$from" "$to" "$UNIT_PATH" "$JOURNAL" "$ACTOR" <<'PY' 2>/dev/null || true
+import json, sys, time
+bak, root, frm, to, unit_path, journal, actor = sys.argv[1:8]
+json.dump({"ts": int(time.time()), "from": frm, "to": to, "root": root,
+           "unit_path": unit_path, "journal": journal, "actor": actor,
+           "contents": ["mihomo", "conf/", unit_path.rsplit("/", 1)[-1]]},
+          open(bak + "/meta.json", "w", encoding="utf-8"), ensure_ascii=False)
+PY
+
+  # ---- 步骤 2: 升级（已有安装器；它内部会下载/校验/替换/重启） ----
+  local logf="$bak/install.log" irc=0
+  : >"$logf" 2>/dev/null || true
+  _upgrade_install "$to" "$logf" || irc=$?
+  local new_ver old_sha new_sha
+  old_sha="$(sha256sum "$bak/mihomo" 2>/dev/null | awk '{print $1}')"
+  new_sha="$(sha256sum "$BIN" 2>/dev/null | awk '{print $1}')"
+  new_ver="$(_upgrade_version_of "$BIN" 2>/dev/null || true)"
+
+  # 目标版本是"确定的"吗？
+  #   --to / 本地内核文件自报版本 → 确定，装完必须**正好**是这个版本；
+  #   从网络查到的 latest（tag）→ 不作数：release tag 和内核自报版本可能对不齐，
+  #   以装完实际自报的版本为准（否则会把正常升级误判成失败）。
+  local enforce_to=0
+  [[ -n "$to_arg" ]] && enforce_to=1
+  [[ "$to_src" == "local_bin" && -n "$to" ]] && enforce_to=1
+
+  local install_cause=""
+  if [[ $irc -ne 0 ]]; then
+    install_cause="安装器失败 (rc=$irc)"
+  elif [[ -z "$new_ver" ]]; then
+    install_cause="安装后的二进制不可执行（mihomo -v 无输出）"
+  elif [[ $enforce_to -eq 1 ]] && [[ "$new_ver" != "$to" ]]; then
+    install_cause="安装器装出的是 $new_ver，不是目标 $to（可能被它自己的启动检查回滚了；见 $logf）"
+  elif [[ $enforce_to -eq 0 ]] && [[ "$new_ver" == "$from" ]] \
+       && [[ -n "$old_sha" && "$old_sha" == "$new_sha" ]]; then
+    # 版本号没变、字节也没变 = 安装器其实什么都没换（被它自己的启动检查回滚了）。
+    # 只看版本号会误判"同版本重装"（字节变了）这种情况。
+    install_cause="安装器没有换成新版本（仍是 $from，且二进制字节未变；可能被它自己的启动检查回滚了，见 $logf）"
+  fi
+  # 目标版本不确定时，to 以实际装成的版本为准（journal / 输出一致）。
+  if [[ $enforce_to -eq 0 && -n "$new_ver" && "$new_ver" != "$to" ]]; then
+    to="$new_ver"
+  fi
+
+  local steps="backup,install,restart,verify"
+  local vj=""
+
+  if [[ -z "$install_cause" ]]; then
+    # ---- 步骤 3: 重启（安装器已重启过一次；这里显式再重启一次，确保跑的是
+    #      刚落地的那份二进制，而不是它检查通过时的旧进程） ----
+    timeout 60 systemctl restart "$UNIT" >/dev/null 2>&1 || true
+    sleep "$SETTLE" 2>/dev/null || sleep 2
+    # ---- 步骤 4: 验证（真实状态） ----
+    vj="$(_upgrade_verify "$BIN" "$(_m_conf_abs)" "$UNIT")"
+    if ! _upgrade_ok "$vj"; then
+      # 给内核一次机会：刚 restart 时 bind 可能晚一拍，2 秒后复验一次，
+      # 避免把"慢"误判成"坏"（误回滚也是有代价的）。
+      sleep 2 2>/dev/null || true
+      vj="$(_upgrade_verify "$BIN" "$(_m_conf_abs)" "$UNIT")"
+    fi
+    if _upgrade_ok "$vj"; then
+      _upgrade_log "$from" "$to" "ok" "" "$vj" "$bak" "$ACTOR" || true
+      emit "$(_upgrade_data "$from" "$to" "ok" "$bak" "$vj" "$steps" \
+               "{\"changed\":true,\"unit\":\"$UNIT\",\"target_source\":\"$to_src\"}")" \
+        "upgraded"
+      return 0
+    fi
+  fi
+
+  # ---- 失败：归因 + 回滚 ----
+  # install_cause 非空 = 安装器那一步就失败了（二进制可能压根没换）。
+  local cause="$install_cause"
+  if [[ -z "$cause" ]]; then
+    cause="$(_upgrade_fail_desc "$vj")"
+  fi
+  [[ -n "$vj" ]] || vj="$(_upgrade_verify "$BIN" "$(_m_conf_abs)" "$UNIT")"
+
+  local rb_ok=1 rb_cmd_ok=0 vafter=""
+  if _upgrade_rollback "$bak"; then
+    rb_cmd_ok=1
+    sleep "$SETTLE" 2>/dev/null || sleep 2
+    vafter="$(_upgrade_verify "$BIN" "$(_m_conf_abs)" "$UNIT")"
+    if _upgrade_ok "$vafter"; then rb_ok=0; fi
+  fi
+
+  local steps_rb="backup,install,restart,verify,rollback"
+  [[ -n "$install_cause" ]] && steps_rb="backup,install,rollback,verify"
+  local rolled_to
+  rolled_to="$(_upgrade_version_of "$BIN" 2>/dev/null || true)"
+  [[ -n "$rolled_to" ]] || rolled_to="$from"
+
+  if [[ $rb_ok -eq 0 ]]; then
+    # 回滚成功：契约要求 message 同时说清三件事。
+    local vtxt="$cause"
+    local changed=0
+    [[ -n "$old_sha" && -n "$new_sha" && "$old_sha" != "$new_sha" ]] && changed=1
+    if [[ -z "$install_cause" || $changed -eq 1 ]]; then
+      _upgrade_log "$from" "$to" "rolled_back" "$vtxt" "$vj" "$bak" "$ACTOR" || true
+      _json_fail ROLLED_BACK \
+        "升级到 $to 后服务未通过验证（$vtxt），已回滚到 $rolled_to；本次故障由升级导致" \
+        "$(_upgrade_data "$from" "$to" "rolled_back" "$bak" "$vj" "$steps_rb" \
+             '{"cause":"upgrade"}' "$vafter" "$rolled_to")" 1
+    fi
+    # 安装器失败且内核字节完全没变：这不是"升级导致故障"，是升级没做成
+    # （下载/校验失败）。用契约里的 DEPENDENCY_MISSING(7)，别谎报故障归因。
+    _upgrade_log "$from" "$to" "failed" "$vtxt" "$vj" "$bak" "$ACTOR" || true
+    _json_fail DEPENDENCY_MISSING \
+      "升级未完成：$vtxt；内核与配置保持原样（当前 $rolled_to），服务已验证可用。缺的多是网络/下载或内核文件本身，详见 $logf" \
+      "$(_upgrade_data "$from" "$to" "failed" "$bak" "$vj" "$steps_rb" \
+           '{"cause":"install","unchanged":true,"install_log":"'"$logf"'"}' "$vafter" "$rolled_to")" 7
+  fi
+
+  # 回滚也失败：不假装。state=failed + ROLLBACK_FAILED + 需要人工介入。
+  _upgrade_log "$from" "$to" "failed" "rollback failed: $cause" "${vafter:-$vj}" "$bak" "$ACTOR" || true
+  local rb_note="回滚命令执行成功但服务仍不可用"
+  [[ $rb_cmd_ok -eq 0 ]] && rb_note="回滚命令本身就失败了（cp/mv/systemctl 报错，见 $logf 与上面的备份目录）"
+  local rb_cmd_json="true"
+  [[ $rb_cmd_ok -eq 1 ]] || rb_cmd_json="false"     # JSON 要 true/false，不要 1/0
+  _json_fail ROLLBACK_FAILED \
+    "升级到 $to 后验证未通过（$cause），回滚到 $rolled_to 后**仍不可用**（$rb_note：$(_upgrade_fail_desc "${vafter:-$vj}")）。需要人工介入：systemctl status $UNIT；看 $ROOT/error-mihomo.log；备份在 $bak（mihomo + conf + 单元可直接拷回）" \
+    "$(_upgrade_data "$from" "$to" "failed" "$bak" "$vj" "$steps_rb" \
+         '{"cause":"upgrade","rollback_failed":true,"rollback_cmd_ok":'"$rb_cmd_json"',"install_log":"'"$logf"'"}' \
+         "${vafter:-}" "")" 1
+}
+
 # ------------------------------------------------------------------ 分发
 CMD="${1:-}"; shift || true
 
@@ -1675,6 +2393,7 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes) cmd_server_nodes ;;
+      upgrade) cmd_server_upgrade "$@" ;;
       config)  # server config validate（只读校验：真的跑 mihomo -t -d conf）
                csub="${1:-}"; shift || true
                case "$csub" in
