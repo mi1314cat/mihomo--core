@@ -890,7 +890,13 @@ _m_node_del_script() {  # $1=管理协议 → 脚本名（stdout）
 _m_node_gen_ids() {  # stdout: all.sh 的 ALL_GEN_IDS（空格分隔）
   local allsh="$ROOT/src/conf/all.sh" ids=""
   if [[ -f "$allsh" ]]; then
-    ids="$(sed -n 's/^ALL_GEN_IDS="\([^"]*\)".*/\1/p' "$allsh" | head -1)"
+    # 原来这里是 `sed -n '.../p' "$allsh" | head -1`。head 拿到第一行就退出,
+    # sed 若还在写就被 SIGPIPE 杀掉（141）; 本文件开着 `set -o pipefail`,
+    # 于是整条管道非零 → ids 可能拿到空串 → 静默回落到下面硬编码的副本。
+    # 那样"以 all.sh 为唯一真源"就名存实亡, 用户会看到"all.sh 里明明有这个
+    # 档位, kctl 却说不支持"。
+    # 改法: 用 awk 自己取首个并 exit —— 没有管道, 也就不存在上游吃 SIGPIPE。
+    ids="$(awk -F'"' '/^ALL_GEN_IDS="/ { print $2; exit }' "$allsh")"
   fi
   printf '%s' "${ids:-$M_NODE_PROTOS}"
 }
@@ -1265,6 +1271,15 @@ PY
 }
 
 # ------------------------------------------------------------------ server nodes
+# 两种片段形态都必须数：服务端生成器（src/conf/*.sh）产的是 `listeners:`，
+# 客户端形态才用 `proxies:`。原来只读 proxies，于是真实服务端安装上
+# node_count 恒为 0（status / node export 都对，只有这里错），PCC 界面
+# 会显示"0 个节点"。见 docs/MAINTAINER.md 坑 3。
+#
+# 输出形状保持兼容：每个节点仍有 name / type / file 三个键（老调用方不受影响），
+# 另加 port / protocol（同一份 `type:` 值）便于调用方做端口与协议展示。
+# 去重键 = (name, type, port)：同一节点被 listeners/proxies 两侧重复声明时只算一次，
+# 不同端口/不同协议仍各算一个。
 cmd_server_nodes() {
   ROLE=server
   [[ -d "$CONFIGD_DIR" ]] || _json_fail UNSUPPORTED "未安装服务端组件 (无 config.d)" "null" 3
@@ -1272,6 +1287,31 @@ cmd_server_nodes() {
 import json, os, sys, glob, re
 cdir = sys.argv[1]
 nodes = []
+seen = set()
+
+def _port(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        return int(s) if s.isdigit() else (s or None)
+    return str(v)
+
+def add(name, typ, port, fname):
+    key = (str(name), None if typ is None else str(typ), None if port is None else str(port))
+    if key in seen:
+        return
+    seen.add(key)
+    nodes.append({
+        "name": name,
+        "type": None if typ is None else str(typ),
+        "file": fname,
+        "port": port,
+        "protocol": None if typ is None else str(typ),
+    })
+
 try:
     import yaml
     has_yaml = True
@@ -1289,14 +1329,16 @@ for p in sorted(glob.glob(os.path.join(cdir, "*.yaml"))):
         for doc in docs:
             if not isinstance(doc, dict):
                 continue
-            for pr in (doc.get("proxies") or []):
-                if isinstance(pr, dict):
-                    nodes.append({"name": pr.get("name"), "type": pr.get("type"), "file": name})
+            # 服务端形态在前，客户端形态在后；两边字段都叫 type:。
+            for key in ("listeners", "proxies"):
+                for item in (doc.get(key) or []):
+                    if isinstance(item, dict) and item.get("name") is not None:
+                        add(item.get("name"), item.get("type"), _port(item.get("port")), name)
     else:
         txt = open(p, encoding="utf-8", errors="replace").read()
-        # 简易：按 - name: 行提取
+        # 无 PyYAML 时按 `- name:` 行提取（listeners/proxies 两种形态都是这个形状）
         for m in re.finditer(r'^\s*-\s*name\s*:\s*(.+)$', txt, re.M):
-            nodes.append({"name": m.group(1).strip().strip('"\''), "type": "", "file": name})
+            add(m.group(1).strip().strip('"\''), "", None, name)
 print(json.dumps({"node_count": len(nodes), "nodes": nodes}, ensure_ascii=False))
 PY
   local out; out="$(cat /tmp/.kctl-sn.$$ 2>/dev/null)"; rm -f /tmp/.kctl-sn.$$

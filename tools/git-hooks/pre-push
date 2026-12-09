@@ -1,87 +1,32 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # =============================================================
-# pre-push 闸门: 挡住「本地 main 落后 → 把远端 main 推回退」
+# tools/git-hooks/pre-push — thin wrapper（判据实现只有一份）
 #
-# 为什么需要这个钩子 (这个坑实际踩了三次):
+# 真正的判据在 tools/prepush_check.sh：已改成**快进安全判据**
+# （远端 main 必须是本地待推提交的祖先，否则拒绝），不再要求
+# "本地 main == refactor/v2" —— 那两条分支已分叉 192/224，等式永远为假。
 #
-#   本项目 main 与 refactor/v2 约定**完全一致**。日常开发只提交到
-#   refactor/v2, 本地 main 会一直停在旧位置。此时 `git push origin main`
-#   推的是**那个过期的本地 main**, 远端 main 直接倒退两个提交。
-#   更糟的是 git 会报 `forced update` 且**退出码 0** —— 看起来像成功。
+# 本文件只做一件事：把 git 的 stdin（ref 行）与参数转给实现。
+# 这样改判据只改 tools/prepush_check.sh，已安装的钩子无需重新安装。
 #
-#   实测三次:
-#     第一次  以为 `git push --force origin main refactor/v2` 能同时推两个,
-#             其实只更新了 refactor/v2
-#     第二次  改推 `main` 单独一次 —— 把 main 推回退了 88e7545 -> b0188bb
-#     第三次  `git branch -f main refactor/v2` 之后又提交了新东西,
-#             main 再次落后 —— 一次性修复挡不住下一次
-#
-#   结论: **一次性修复不是修复。** 必须让错误做法在机制上无法完成。
-#
-# 行为: 要推 refs/heads/main 时, 先比对本地 main 与 refactor/v2;
-#       不一致就拒绝, 并直接给出正确的命令。
+# 安装/校验（不要手抄）:
+#     bash tools/prepush_check.sh install    # 装到 .git/hooks/pre-push
+#     bash tools/prepush_check.sh check      # 校验"已安装且未过期"（check_all 闸门）
+#     bash tools/prepush_check.sh selftest   # 临时仓库跑 放行/快进/回退 三条路径
 # =============================================================
 set -u
 
-remote="${1:-origin}"
-status=0
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || root=""
+if [ -z "$root" ]; then
+    root="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)"
+fi
+impl="$root/tools/prepush_check.sh"
 
-while read -r local_ref local_sha remote_ref remote_sha; do
-    case "$remote_ref" in
-        refs/heads/main) ;;
-        *) continue ;;
-    esac
-
-    # 删除分支的推送 (local_sha 全 0) 不拦
-    case "$local_sha" in 0000000000000000000000000000000000000000) continue ;; esac
-
-    tip_ref=$(git rev-parse --verify --quiet refs/heads/refactor/v2 || echo "")
-    if [ -z "$tip_ref" ]; then
-        echo "pre-push: 找不到本地 refactor/v2, 无法校验 main" >&2
-        exit 1
-    fi
-
-    if [ "$local_sha" != "$tip_ref" ]; then
-        echo "" >&2
-        echo "  ✘ 拒绝推送 refs/heads/main" >&2
-        echo "" >&2
-        echo "    本地 main      = $(git rev-parse --short "$local_sha" 2>/dev/null || echo "$local_sha")" >&2
-        echo "    refactor/v2    = $(git rev-parse --short "$tip_ref")" >&2
-        echo "" >&2
-        echo "    本地 main 落后于 refactor/v2。直接推 main 会让**远端 main 倒退**。" >&2
-        echo "    (git 对此只报 forced update, 退出码仍是 0 —— 看起来像成功)" >&2
-        echo "" >&2
-        echo "    正确做法 (用 refspec 映射, 不碰本地 main):" >&2
-        echo "        git push --force $remote refactor/v2:main" >&2
-        echo "" >&2
-        echo "    或者先对齐再推:" >&2
-        echo "        git branch -f main refactor/v2 && git push $remote main" >&2
-        echo "" >&2
-        status=1
-    fi
-done
-
-# ---------- 写 src/VERSION ----------
-#
-# 内容哈希, 不是提交号: 用提交号的话每次提交 (哪怕只改 README) 都会让面板
-# 提示有更新, 而版本号的用处恰恰是回答"我这台机器的脚本是不是最新的"。
-# ⚠ 内容哈希在推送**之后**才算最终值, 所以推完这一轮还要再补一个提交 ——
-#   这是自指的固有代价, 不影响判断: 比对的是"本机装的"与"GitHub 上的"。
-#
-# 先算好再决定推不推: 闸门拒绝时不能留下"版本已更新但没推上去"的 VERSION。
-if [ "$status" -eq 0 ]; then
-    _v=$(while read -r f; do
-            case "$f" in ''|'#'*) continue ;; src/VERSION) continue ;; esac
-            cat "$f" 2>/dev/null
-        done < src/manifest.txt | sha1sum 2>/dev/null | cut -c1-12)
-    if [ -n "$_v" ]; then
-        _cur=$(head -1 src/VERSION 2>/dev/null | tr -d '[:space:]')
-        if [ "$_cur" != "$_v" ]; then
-            printf '%s\n' "$_v" > src/VERSION
-            git add src/VERSION 2>/dev/null || true
-            echo "  已更新 src/VERSION -> $_v" >&2
-        fi
-    fi
+if [ ! -f "$impl" ]; then
+    # fail closed: 找不到实现就不放行（宁可挡住一次推送，也不能让"推回退"通过）
+    echo "pre-push: 找不到实现 $impl" >&2
+    echo "          请在本仓库根执行: bash tools/prepush_check.sh install" >&2
+    exit 1
 fi
 
-exit $status
+exec bash "$impl" hook "$@"

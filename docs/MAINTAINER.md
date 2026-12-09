@@ -12,8 +12,10 @@
 bash tools/check_all.sh
 ```
 
-> 当前基线：干净 HEAD（`850eb9f`）= **18/19**，唯一红的是 `管道早退`
-> （`kctl.sh:893` 的 `sed | head -1`）。改完你自己的东西之后，红灯**不应该变多**。
+> 当前基线：干净 HEAD（`4606c81` + 本轮三处修复，未提交）= **19/19 全绿**。
+> 三处已修的旧账：`管道早退`（`kctl.sh` 的 `sed | head -1` 换成 `awk`）、
+> `kctl server nodes` 不数 `listeners:`、`pre-push` 判据失效。
+> 改完你自己的东西之后，红灯**不应该变多**。
 
 ---
 
@@ -211,33 +213,50 @@ ssh <测试机> 'bash /root/catmi/mihomo/kctl.sh server node export --json'  # �
 
 ## 已知坑
 
-### 坑 1：`pre-push` 为什么要拦 `main`
-
-钩子的判据：**推 `refs/heads/main` 时，本地 `main` 必须等于本地 `refactor/v2`**，
-否则拒绝并打印正确命令。
+### 坑 1：`pre-push` 为什么要拦 `main`（判据已换成**快进安全**）
 
 它防的是这个坑（**实际踩了三次**）：本地 `main` 停在旧位置时执行
 `git push origin main`，推的是**过期的本地 main**，远端 main 直接倒退；
 而 git 只报一句 `forced update`、**退出码 0**，看起来像成功。
 
-**但现在这个判据已经不成立**（见坑 2）：两条分支已分叉，钩子会拒掉**所有**
-`main` 推送。收敛之前要发版，用显式 refspec：
+旧判据「本地 `main` 必须等于本地 `refactor/v2`」**已作废**（坑 2：两分支分叉
+192/224，等式永远为假 → 钩子拒掉所有 `main` 推送，成了路障）。现在的判据
+**只看快进关系，不看是哪条分支**：
+
+| 推 `refs/heads/main` 时 | 结果 |
+|---|---|
+| 远端 main 不存在（`remote_sha` 全 0） | **放行**（首次推送） |
+| 远端 main 是本地待推提交的祖先 | **放行**（快进，不丢远端任何提交） |
+| 不是祖先（会**回退/强推**） | **拒绝**，打印"请先合并/对齐" |
+| 删除远端 main（`local_sha` 全 0） | **拒绝**（同样是丢远端提交） |
+| 本地没有远端那个提交对象（没 fetch 到） | **拒绝**（无法证明快进，fail closed，提示先 `git fetch`） |
+
+要发版而本地落后时，正确做法是**先把远端合进来**，让远端提交成为祖先：
 
 ```bash
-git push --force origin refactor/v2:main      # 用 refspec 映射，不碰本地 main
-# 或先对齐（会丢 main 独有提交，分叉时**不要**用）：
-# git branch -f main refactor/v2 && git push origin main
+git fetch origin main && git merge origin/main   # 解决冲突后
+git push origin main
 ```
 
-钩子本体在 `tools/git-hooks/pre-push`（进版本控制），但 git 只认
-`.git/hooks/pre-push` 那份 —— 新 clone 的机器没有，`check_all.sh` 的
-`pre-push 钩子` 闸门会检查"存在 + 内容一致"，不通过就是没装：
+分叉收敛（如 `main` 与 `refactor/v2`）也走同一条路：先 `git merge`，快进判据
+自然成立。**再没有"必须用 `--force` refspec"这种绕法** —— 强推会被钩子拒。
+
+判据实现只有一份：**`tools/prepush_check.sh`**（`hook` / `install` / `check` /
+`selftest` 四个模式）。`tools/git-hooks/pre-push` 只是一层薄包装（转给实现），
+所以改判据只改 `prepush_check.sh`，已安装的钩子不用重装。钩子可由
+`tools/prepush_check.sh` **安装/校验**：
 
 ```bash
-cp tools/git-hooks/pre-push .git/hooks/pre-push && chmod 755 .git/hooks/pre-push
+bash tools/prepush_check.sh install    # 装到 .git/hooks/pre-push（cp 包装 + chmod）
+bash tools/prepush_check.sh check      # 校验"已安装、可执行、未过期"（check_all 闸门）
+bash tools/prepush_check.sh selftest   # 临时 git 仓库跑：首次/快进/回退/删分支四条路径
 ```
 
-### 坑 2：`refactor/v2` 与 `main` 已分叉 192 / 224
+`check_all.sh` 的 `pre-push 钩子` 闸门已改为转调 `check`。新 clone 的机器上
+钩子是缺的，闸门红一次就是提醒你装；`selftest` 是判据本身的回归测试（不碰网络、
+不碰真实仓库）。
+
+### 坑 2：`refactor/v2` 与 `main` 已分叉 192 / 224（判据已改，分叉不再是阻塞）
 
 | 事实 | 值 |
 |---|---|
@@ -245,34 +264,53 @@ cp tools/git-hooks/pre-push .git/hooks/pre-push && chmod 755 .git/hooks/pre-push
 | `refactor/v2` 独有 | 192 个提交 |
 | `main` 独有 | 224 个提交 |
 
-后果：坑 1 的钩子判据（"两者相等"）永远不成立 → `git push origin main` 必被拒；
-而 `git branch -f main refactor/v2` 会丢掉 main 的 224 个提交。
+旧判据（"两者相等"）在分叉下永远为假，于是 `git push origin main` 必被拒。
+现在钩子已改成快进判据（坑 1），**分叉本身不再阻塞推送** —— 阻塞解除的方式
+是把远端 main 合进本地，而不是对齐分支。
+
+仍然成立的一条：`git branch -f main refactor/v2` 会丢掉 main 独有的 224 个提交，
+**别再这么做**；要么 `git merge`，要么保留 `main` 的历史。
 
 **建议**：先定一条发布分支（推荐 `main`），把另一条上有价值的东西挑过来，
-然后把 `refactor/v2` 冻结；同时把钩子判据从"两分支内容相等"改成
-"拒绝非快进推送 main"（`git merge-base --is-ancestor <remote_sha> <local_sha>`）。
-判据改之前，别删钩子 —— 坑 1 那个"推回退且退出码 0"的风险仍然真实。
+然后把 `refactor/v2` 冻结。
 
-### 坑 3：`kctl server nodes` 对纯 listener 片段计数为 **0**
+### 坑 3：`kctl server nodes` 曾对纯 listener 片段计数为 **0**（已修）
 
 服务端节点片段用的是 `listeners:`（`src/conf/*.sh` 生成的都是这个结构），
-而 `cmd_server_nodes()` 里的解析只读 `doc.get("proxies")`。
+而 `cmd_server_nodes()` 原来只读 `doc.get("proxies")` → 真实安装上 `node_count`
+恒为 0（`status` / `node export` 都对，只有它错，PCC 界面显示"0 个节点"）。
 
-实测（一个只含 `listeners:` 的假根）：
+
+实测（一个只含 `listeners:` 的假根，修复前 / 修复后）：
 
 ```bash
-SRV_ROOT=$R bash kctl.sh status --json       # node_count: 1   ← 数 `- name:` 行，正确
-SRV_ROOT=$R bash kctl.sh server nodes --json # node_count: 0   ← 只数 proxies，漏了
-SRV_ROOT=$R bash kctl.sh server node export --json  # 1 个节点，正确（读 listeners）
+# 夹具: conf/config.d/01-hy2.yaml + 02-tj.yaml (都只有 listeners:)
+SRV_ROOT=$R bash kctl.sh status --json       # node_count: 2       ← 数 `- name:` 行
+# 修复前:
+SRV_ROOT=$R bash kctl.sh server nodes --json # node_count: 0       ← 只数 proxies, 漏了
+# 修复后:
+SRV_ROOT=$R bash kctl.sh server nodes --json # node_count: 2
+#   nodes: [{"name":"HK-01","type":"hysteria2","file":"01-hy2.yaml","port":25001,"protocol":"hysteria2"},
+#           {"name":"JP-02","type":"trojan","file":"02-tj.yaml","port":25002,"protocol":"trojan"}]
+SRV_ROOT=$R bash kctl.sh server node export --json  # 2 个节点（一直是对的）
 ```
 
-所以：**`status` 和 `node export` 是对的，`server nodes` 是错的**。
-PCC 侧的 `probe_mihomo` 也读 `listeners`（还会补 `config.d` 片段、按节点名去重），
-所以"PCC 界面有节点、`server nodes` 说 0"是预期现象，不是节点丢了。
+当前实现（`cmd_server_nodes()`）与 `node export` 口径一致：
 
-修法（两行级别，本次未改）：把 `cmd_server_nodes()` 里的 `doc.get("proxies")`
-扩成 `(doc.get("listeners") or []) + (doc.get("proxies") or [])`，
-`type` 字段两边同名字段都叫 `type`。改完用上面的假根三连验证。
+- **两种形态都数**：每个 doc 先读 `listeners:`（服务端），再读 `proxies:`（客户端形态）；
+- **字段兼容**：老调用方用的 `name` / `type` / `file` 三个键原样保留，只**新增**
+  `port`（区间端口原样保留字符串）与 `protocol`（与 `type` 同值）；
+- 去重键 `(name, type, port)`：同一节点被两侧重复声明只算一次，不同端口各算一个；
+- `00-*.yaml` 仍然跳过（与合并顺序里的基础片段约定一致）。
+
+> 无 PyYAML 时的兜底分支按 `- name:` 行提取，listeners / proxies 两种形态都是这个形状，
+> 所以也一并修好了。
+>
+> **回归自测夹具**（本机跑，不需要部署服务）：造一个只含 `listeners:` 的
+> `conf/config.d/*.yaml`，`SRV_ROOT=<假根> bash kctl.sh server nodes --json`
+> 应得到与 `status` 同样数量的节点（注意 `00-*` 不计）。
+> 更省事的做法：把上面那段 `node_count` 断言写进 `tools/` 的闸门。
+
 
 ### 坑 4：`src/conf/*.sh` 不走 PCC 的 vendor
 

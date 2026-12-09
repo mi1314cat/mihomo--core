@@ -55,28 +55,20 @@ run_gate "接口一致"     bash tools/check_interfaces.sh
 # X 内核客户端实测 12 次死 4 次, 用户只看到版本号闪一下就回命令行。
 run_gate "管道早退"     bash tools/check_pipe_early.sh
 
-# pre-push 钩子是否已安装。
+# pre-push 钩子是否已安装, 且**判据是否还是快进安全的那一版**。
 #
-# 钩子本体在 tools/git-hooks/pre-push (版本控制的一部分), 但 git 只认
-# .git/hooks/ 下的副本 —— 换台机器 clone 出来是没有的, 于是「推 main 把
-# 远端推回退」那个坑会重新出现。所以这里查一次。
+# 钩子本体在 tools/git-hooks/pre-push (薄包装), 判据实现只有一份:
+# tools/prepush_check.sh。git 只认 .git/hooks/ 下的副本 —— 换台机器 clone
+# 出来是没有的, 于是「推 main 把远端推回退」那个坑会重新出现。所以这里查一次。
 #
 # 这个坑实际踩了三次, 每次都报 forced update 且**退出码 0**, 看起来像成功。
+#
+# ★ 旧判据「本地 main 必须等于 refactor/v2」已失效(两分支分叉 192/224,
+#   等式永远为假 → 拒掉所有 main 推送)。现在是快进判据:
+#   远端 main 是本地待推提交的祖先才放行。安装/校验/自测统一走
+#   tools/prepush_check.sh, 所以这里只转调它, 不再自己抄一份判据。
 git_hook() {
-    local src=tools/git-hooks/pre-push dst=.git/hooks/pre-push
-    [[ -f "$src" ]] || { printf "❌ 钩子源文件缺失: %s\n" "$src"; return 1; }
-    if [[ ! -x "$dst" ]]; then
-        printf "❌ pre-push 钩子未安装 (或不可执行): %s\n" "$dst"
-        printf "   安装: cp %s %s && chmod 755 %s\n" "$src" "$dst" "$dst"
-        return 1
-    fi
-    # 内容必须一致 —— 只存在但内容过期同样没意义
-    if ! cmp -s "$src" "$dst"; then
-        printf "❌ pre-push 钩子内容过期: %s\n" "$dst"
-        printf "   更新: cp %s %s\n" "$src" "$dst"
-        return 1
-    fi
-    return 0
+    bash tools/prepush_check.sh check
 }
 run_gate "pre-push 钩子" git_hook
 
