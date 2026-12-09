@@ -407,10 +407,25 @@ cmd_capabilities() {
   # 于是在错的方向上排查。这里复用 _client_unavailable_reason —— 与真正拦住
   # client.* 的是同一句话（同源）。可用时该参数不会被输出。
   local client_reason; client_reason="$(_client_unavailable_reason)"
+  # 升级能力的前置：安装器 + 配置 + 单元 + systemctl。缺一项就如实报 false + 原因，
+  # 免得 PCC 显示一个"点了必然失败"的按钮（RN 实战：功能已实现但能力表漏声明，
+  # 面板就一直藏着这个功能）。
+  local u_ok="false" u_reason=""
+  if [[ ! -f "$ROOT/src/core_install.sh" ]]; then
+    u_reason="缺少 src/core_install.sh（升级入口）"
+  elif [[ ! -f "$CONFIGD_DIR/config.yaml" && ! -f "$SRV_CONF_DIR/config.yaml" ]]; then
+    u_reason="缺少 conf/config.yaml"
+  elif ! command -v systemctl >/dev/null 2>&1; then
+    u_reason="本机没有 systemctl，无法重启/验证"
+  elif ! systemctl cat mihomo.service >/dev/null 2>&1; then
+    u_reason="没有 mihomo.service 单元"
+  else
+    u_ok="true"
+  fi
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" \
-                          "$has_configd" "$has_bin" "$has_pyyaml" <<'PY'
+                          "$has_configd" "$has_bin" "$has_pyyaml" "$u_ok" "$u_reason" <<'PY'
 import json, sys
-role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml = sys.argv[1:11]
+role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml, uok, ureason = sys.argv[1:13]
 b = lambda s: s == "true"
 # 两条新命令的门控逐项对齐实现里的真实闸门（cmd_server_config_validate /
 # cmd_server_node_export），不另写一套判据。
@@ -463,6 +478,12 @@ print(json.dumps({
                            "note": "只读；secrets_included=false（不含 uuid/密码/私钥/证书私钥）；--name 按片段名或 listener 名筛选"},
     # validate：直接跑 mihomo -t -d <conf>（与面板/share 走的同一条内核校验路径），
     # 不自己解析 YAML 判合法性。配置坏 → INVALID_CONFIG(1) + 内核原文 tail。
+    "server.upgrade":      {"supported": b(uok), "since": 1 if b(uok) else None,
+                            "reason": ureason or None,
+                            "auto_rollback": True if b(uok) else False,
+                            "journal": "upgrade-history.jsonl" if b(uok) else None,
+                            "verify": ["unit_active", "config_valid", "port_listening"] if b(uok) else [],
+                            "note": "复用 src/core_install.sh；失败自动还原二进制/配置/单元并写 upgrade-history.jsonl"},
     "server.config.validate": {"supported": v_ok, "since": 1 if v_ok else None,
                                "reason": v_reason,
                                "note": "mihomo -t -d conf；坏配置返回 INVALID_CONFIG 与 output_tail"},
