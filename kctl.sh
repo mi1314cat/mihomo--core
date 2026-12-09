@@ -17,6 +17,8 @@
 #   kctl.sh server nodes       [--json]
 #   kctl.sh server node create --proto <gen-id> [--port N] [--domain D] [--timeout S] [--json]
 #   kctl.sh server node remove --name <片段名|tag> [--timeout S] [--json]
+#   kctl.sh server node export [--name <片段名|listener 名>] [--json]
+#   kctl.sh server config validate [--json]
 #   kctl.sh service status|start|stop|restart [--json]
 #
 # --json 语义（V-35 修：此前这里解析了 flag 却**什么都不做**，属空操作）：
@@ -390,16 +392,33 @@ cmd_capabilities() {
   # 之前探测要求 CLI_CONF 存在，import 却只查 client.sh，两边不同源）。
   if _client_available; then has_client="true"; fi
   [[ -d "$CONFIGD_DIR" || -f "$ROOT/src/server.sh" ]] && has_server="true"
+  # ★ config.validate / node.export 的 supported 必须与"真的能跑"同源。
+  #   两者的硬前置都是 conf/config.d（服务端安装器独占创建），validate 还要
+  #   mihomo 二进制，export 还要 PyYAML。缺哪项就 false + reason —— 不允许
+  #   "能力表 true、命令却回 UNSUPPORTED(3)"这种自相矛盾（xray 那批踩过）。
+  local has_configd="false" has_bin="false" has_pyyaml="false"
+  [[ -d "$CONFIGD_DIR" ]] && has_configd="true"
+  bin_path >/dev/null 2>&1 && has_bin="true"
+  python3 -c 'import yaml' >/dev/null 2>&1 && has_pyyaml="true"
   ROLE="$role"
   # V-36：reason 不再硬编码"未安装客户端组件"。审核指出：client.* 被拒的真实
   # 原因可能是"客户端根是服务端布局"，而调用方拿到的 reason 却是"没装客户端"，
   # 于是在错的方向上排查。这里复用 _client_unavailable_reason —— 与真正拦住
   # client.* 的是同一句话（同源）。可用时该参数不会被输出。
   local client_reason; client_reason="$(_client_unavailable_reason)"
-  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" <<'PY'
+  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" \
+                          "$has_configd" "$has_bin" "$has_pyyaml" <<'PY'
 import json, sys
-role, hc, hs, schema, croot, cdir, reason = sys.argv[1:8]
+role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml = sys.argv[1:11]
 b = lambda s: s == "true"
+# 两条新命令的门控逐项对齐实现里的真实闸门（cmd_server_config_validate /
+# cmd_server_node_export），不另写一套判据。
+v_ok = b(hcd) and b(hbin)
+e_ok = b(hcd) and b(hyaml)
+v_reason = None if v_ok else (
+    "未安装服务端组件（无 conf/config.d）" if not b(hcd) else "找不到 mihomo 二进制")
+e_reason = None if e_ok else (
+    "未安装服务端组件（无 conf/config.d）" if not b(hcd) else "缺少 PyYAML（python3 -c 'import yaml' 失败）")
 print(json.dumps({
   "schema": int(schema),
   "role": role,
@@ -433,6 +452,19 @@ print(json.dumps({
     # 这一条删除路径。vmess-*/ss 片段没有对应面板脚本 → 该节点返回 UNSUPPORTED(3)。
     "server.node.remove": {"supported": True, "since": 1,
                            "note": "编排 src/conf/<管理协议>.sh 面板菜单 3；vmess-*/ss 片段无面板脚本，返回 UNSUPPORTED"},
+    # export：只读汇总 config.d/*.yaml（片段是唯一真源）+ config.yaml 里手工添加的
+    # listener。只输出 name/protocol/port/config 四个字段，凭据永不进 JSON ——
+    # 实现里还有一道密钥守卫（输出里一旦出现片段中的 uuid/psk/密码就整体失败）。
+    "server.node.export": {"supported": e_ok, "since": 1 if e_ok else None,
+                           "reason": e_reason,
+                           "secrets_included": False,
+                           "fields": ["name", "protocol", "port", "config"],
+                           "note": "只读；secrets_included=false（不含 uuid/密码/私钥/证书私钥）；--name 按片段名或 listener 名筛选"},
+    # validate：直接跑 mihomo -t -d <conf>（与面板/share 走的同一条内核校验路径），
+    # 不自己解析 YAML 判合法性。配置坏 → INVALID_CONFIG(1) + 内核原文 tail。
+    "server.config.validate": {"supported": v_ok, "since": 1 if v_ok else None,
+                               "reason": v_reason,
+                               "note": "mihomo -t -d conf；坏配置返回 INVALID_CONFIG 与 output_tail"},
     "service.control":    {"supported": True, "since": 1},
     "share.list":         {"supported": False, "reason": "未实现"},
   },
@@ -1272,6 +1304,274 @@ PY
   emit "$out" "ok"
 }
 
+# ------------------------------------------------------------------ server config validate
+# 契约：server config validate --json
+#   成功 {"ok":true,"code":"OK","message":"valid",
+#         "data":{kernel,config,valid:true,cmd,output_tail}}
+#   配置坏 {"ok":false,"code":"INVALID_CONFIG","data":{...,"valid":false,...}} 退出码 1
+#   未安装 → UNSUPPORTED(3)
+#
+# 判据只有一条：**真的跑内核** `mihomo -t -d <abs conf>`（面板/share/merge 走的
+# 是同一条路）。kctl 不自己读 YAML 判"合法" —— 那会成为第二个真源；而且
+# mihomo 的 `-t` 与结构白名单（src/lib/validate.py）不是一回事，这里只承诺
+# "内核自己能不能加载"，原文一并回给调用方。
+_m_conf_abs() {  # stdout: conf 的绝对路径（-P：与内核看到的是同一路径）
+  ( cd "$SRV_CONF_DIR" 2>/dev/null && pwd -P )
+}
+
+cmd_server_config_validate() {
+  while (( $# )); do
+    case "$1" in
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（config validate 不接受参数，直接校验 $SRV_CONF_DIR）" "null" 2 ;;
+    esac
+    shift
+  done
+  ROLE=server
+  # 与 capabilities 的 v_ok 同一判据：config.d 存在（服务端安装器独占创建）+ 二进制在。
+  [[ -d "$CONFIGD_DIR" ]] || _json_fail UNSUPPORTED "未安装服务端组件（无 $CONFIGD_DIR）" "null" 3
+  local bin; bin="$(bin_path)" || _json_fail UNSUPPORTED "找不到 mihomo 二进制（core 未安装？）" "null" 3
+  local abs; abs="$(_m_conf_abs)"
+  [[ -n "$abs" ]] || _json_fail UNSUPPORTED "服务端配置目录不可用: $SRV_CONF_DIR" "null" 3
+
+  local timeout="${KCTL_VALIDATE_TIMEOUT:-60}"
+  [[ "$timeout" =~ ^[0-9]+$ && "$timeout" -gt 0 ]] || timeout=60
+  local out rc
+  out="$(timeout "$timeout" "$bin" -t -d "$abs" 2>&1)"; rc=$?
+
+  # 内核原文 tail：最后 30 行，总长截到 1600 字符。换行交给 python 转义 ——
+  # 内核错误信息里带引号/多行是常态，手拼 JSON 必坏。
+  local tail; tail="$(printf '%s' "$out" | tail -n 30)"
+  local data
+  data="$(KCTL_VAL_OUT="$tail" python3 - "$abs" "$rc" <<'PY'
+import json, os, sys
+conf, rc = sys.argv[1], sys.argv[2]
+out = os.environ.get("KCTL_VAL_OUT", "")
+if len(out) > 1600:
+    out = out[-1600:]
+print(json.dumps({"kernel": "mihomo", "config": conf, "valid": rc == "0",
+                  "cmd": "mihomo -t -d conf", "output_tail": out}, ensure_ascii=False))
+PY
+)"
+
+  if [[ "$rc" -eq 0 ]]; then
+    emit "$data" "valid"
+    return 0
+  fi
+  # 124=超时、126/127=二进制不可执行：这不是"配置坏"，别让调用方去改配置。
+  [[ "$rc" -eq 124 ]] && _json_fail INTERNAL "配置校验超时（${timeout}s，内核无响应）" "$data" 1
+  [[ "$rc" -eq 126 || "$rc" -eq 127 ]] && _json_fail INTERNAL "无法执行 $bin（rc=$rc）" "$data" 1
+  _json_fail INVALID_CONFIG "配置校验失败（mihomo -t 退出码 $rc）：见 data.output_tail" "$data" 1
+}
+
+# ------------------------------------------------------------------ server node export
+# 契约：server node export [--name <片段名|listener 名>] --json
+#   {"ok":true,"code":"OK","message":"exported",
+#    "data":{"kernel":"mihomo","secrets_included":false,
+#            "nodes":[{"name","protocol","port","config"}]}}
+#
+# 三条硬约束（是实现在保证，不是口号）：
+#   1) **只读**：不写 config.d、不碰 config.yaml、不重载服务；
+#   2) **片段是唯一真源**：config.d/*.yaml 按文件名排序（与 merge.py 同口径），
+#      config.yaml 只贡献"片段里没有的手工 listener"，同名以片段为准 —— 否则
+#      合并后的 config.yaml 会让每个节点被数两遍；
+#   3) **凭据绝不出圈**：只构造 name/protocol/port/config 四个键，输出前还有
+#      两道守卫 —— ① 字段白名单（多一个键就失败）；② 把片段/主配置里所有疑似
+#      凭据（uuid/password/psk/private-key/short-id/auth/users…）的值收集起来，
+#      任一出现在待输出 JSON 里就整体拒绝（fail closed）。白名单之外的意外
+#      泄露也会被拦住，而不是靠"记得别加字段"。
+cmd_server_node_export() {
+  local name=""
+  while (( $# )); do
+    case "$1" in
+      --name) _need_value --name "$#" "${2:-}"; name="$2"; shift ;;
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（export 支持 --name）" "null" 2 ;;
+    esac
+    shift
+  done
+  if [[ -n "$name" && "$name" == */* ]]; then
+    _json_fail INVALID_ARGUMENT "--name 不接受路径: $name" "null" 2
+  fi
+  if [[ -n "$name" && "$name" == .* ]]; then
+    _json_fail INVALID_ARGUMENT "--name 不接受隐藏文件: $name" "null" 2
+  fi
+  ROLE=server
+  # 与 capabilities 的 e_ok 同一判据：config.d（真安装标记）。
+  [[ -d "$CONFIGD_DIR" ]] || _json_fail UNSUPPORTED "未安装服务端组件（无 $CONFIGD_DIR）" "null" 3
+
+  local errf; errf="$(mktemp 2>/dev/null)" || errf="/tmp/.kctl-export.$$"
+  local out rc
+  out="$(python3 - "$CONFIGD_DIR" "$SRV_CONF_DIR/config.yaml" "$name" 2>"$errf" <<'PY'
+import glob, json, os, re, sys
+
+cdir, mainf, want = sys.argv[1:4]
+
+try:
+    import yaml
+except Exception:
+    sys.stderr.write("需要 PyYAML（python3 -c 'import yaml' 失败）\n")
+    raise SystemExit(4)
+
+# 疑似凭据的键：命中即把整棵子树的标量都当密钥（uuid 在 users[].uuid 这种嵌套里）。
+SECRET_KEY = re.compile(
+    r'(uuid|passw|pwd|psk|private|priv[-_]?key|secret|token|auth|users?|'
+    r'short[-_]?id|obfs|sid|cert|key)', re.I)
+
+
+def load_docs(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return list(yaml.safe_load_all(fh))
+    except Exception as e:
+        # 片段本身坏了不是本命令的职责（config validate 会用内核原文报），只跳过。
+        sys.stderr.write("skip %s: %s\n" % (path, e))
+        return []
+
+
+def listeners_of(docs):
+    out = []
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        ls = d.get("listeners")
+        if isinstance(ls, list):
+            for ln in ls:
+                if isinstance(ln, dict):
+                    out.append(ln)
+    return out
+
+
+def norm_port(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        if s.isdigit():
+            return int(s)
+        return s or None          # 端口区间 "25002-25004" 原样保留
+    if isinstance(v, list):
+        return [norm_port(x) for x in v]
+    return str(v)
+
+
+def scavenge(obj, acc):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and SECRET_KEY.search(k):
+                collect(v, acc)
+            else:
+                scavenge(v, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            scavenge(v, acc)
+
+
+def collect(v, acc):
+    if isinstance(v, dict):
+        for vv in v.values():
+            collect(vv, acc)
+    elif isinstance(v, list):
+        for vv in v:
+            collect(vv, acc)
+    elif isinstance(v, str):
+        s = v.strip()
+        if len(s) >= 8:            # 太短的值（true/v4/端口）没有区分度
+            acc.add(s)
+
+
+frag_paths = sorted(glob.glob(os.path.join(cdir, "*.yaml"))
+                    + glob.glob(os.path.join(cdir, "*.yml")))
+frags = []        # [(path, listeners)]
+secrets = set()
+for p in frag_paths:
+    if os.path.basename(p).startswith("."):
+        continue
+    docs = load_docs(p)
+    if not docs:
+        continue
+    frags.append((p, listeners_of(docs)))
+    scavenge(docs, secrets)
+
+main_docs = load_docs(mainf) if os.path.isfile(mainf) else []
+if main_docs:
+    scavenge(main_docs, secrets)
+main_listeners = listeners_of(main_docs)
+
+
+def node_of(path, ln):
+    nm = ln.get("name")
+    proto = ln.get("type")
+    return {"name": None if nm is None else str(nm),
+            "protocol": None if proto is None else str(proto),
+            "port": norm_port(ln.get("port")),
+            "config": os.path.abspath(path)}
+
+
+# 选择：--name 依次按「片段文件名 / 片段 stem / listener 名」匹配。
+if want:
+    hit = [(p, lns) for p, lns in frags
+           if want in (os.path.basename(p), os.path.splitext(os.path.basename(p))[0])]
+    if hit:
+        picked = [(p, ln) for p, lns in hit for ln in lns]   # 该片段里**全部** listener
+    else:
+        allrec = ([(p, ln) for p, lns in frags for ln in lns]
+                  + [(mainf, ln) for ln in main_listeners])
+        picked = [(p, ln) for p, ln in allrec if str(ln.get("name")) == want]
+        if not picked:
+            sys.stderr.write("找不到片段或 listener: %r（%s）\n" % (want, cdir))
+            raise SystemExit(2)
+else:
+    # 全量：片段优先（config.d 排序），config.yaml 只补片段里没有的 listener。
+    picked, seen = [], set()
+    for p, lns in frags:
+        for ln in lns:
+            nm = ln.get("name")
+            if nm is None or str(nm) in seen:
+                continue
+            seen.add(str(nm))
+            picked.append((p, ln))
+    for ln in main_listeners:
+        nm = ln.get("name")
+        if nm is None or str(nm) in seen:
+            continue
+        seen.add(str(nm))
+        picked.append((mainf, ln))
+
+nodes = [node_of(p, ln) for p, ln in picked if ln.get("name") is not None]
+
+# 守卫 1：字段白名单（多/少一个键就失败，不靠"记得别加"）
+ALLOW = {"name", "protocol", "port", "config"}
+for n in nodes:
+    if set(n) != ALLOW:
+        sys.stderr.write("字段白名单校验失败: %r\n" % sorted(set(n)))
+        raise SystemExit(3)
+
+payload = json.dumps({"kernel": "mihomo", "secrets_included": False,
+                      "nodes": nodes}, ensure_ascii=False)
+
+# 守卫 2：密钥值扫描（fail closed：命中就不输出任何节点）
+leaked = [s for s in secrets if s in payload]
+if leaked:
+    sys.stderr.write("密钥守卫: 输出里出现 %d 个疑似凭据值，已整体拒绝\n" % len(leaked))
+    raise SystemExit(3)
+
+sys.stdout.write(payload + "\n")
+PY
+)"; rc=$?
+  local err; err="$(cat "$errf" 2>/dev/null)"; rm -f "$errf"
+
+  case "$rc" in
+    0) emit "$out" "exported" ;;
+    2) _json_fail NOT_FOUND "找不到片段或 listener: ${name:-（config.d 为空）}（$CONFIGD_DIR）" "null" 4 ;;
+    3) _json_fail INTERNAL "导出被密钥/字段守卫拦下，已拒绝输出（内核侧 bug，不是调用方问题）：$(printf '%s' "$err" | tail -2 | tr '\n' ' ')" "null" 1 ;;
+    4) _json_fail UNSUPPORTED "缺少 PyYAML（python3 -c 'import yaml' 失败），无法解析片段" "null" 3 ;;
+    *) _json_fail INTERNAL "导出失败（rc=$rc）：$(printf '%s' "$err" | tail -3 | tr '\n' ' ')" "null" 1 ;;
+  esac
+}
+
 # ------------------------------------------------------------------ service
 cmd_service() {
   local op="${1:-status}"
@@ -1333,13 +1633,21 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes) cmd_server_nodes ;;
+      config)  # server config validate（只读校验：真的跑 mihomo -t -d conf）
+               csub="${1:-}"; shift || true
+               case "$csub" in
+                 validate) cmd_server_config_validate "$@" ;;
+                 "")       _json_fail INVALID_ARGUMENT "缺少 config 子命令（可用: validate）" "null" 2 ;;
+                 *)        _json_fail UNSUPPORTED "server config $csub 未实现（可用: validate）" "null" 3 ;;
+               esac ;;
       node)  # 外层已 shift 一次：此时 $1 才是 node 的子命令（草稿误用了 $2）。
              nsub="${1:-}"; shift || true
              case "$nsub" in
                create) cmd_server_node_create "$@" ;;
                remove) cmd_server_node_remove "$@" ;;
-               "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令（create|remove）" "null" 2 ;;
-               *)      _json_fail UNSUPPORTED "server node $nsub 未实现（可用: create|remove）" "null" 3 ;;
+               export) cmd_server_node_export "$@" ;;
+               "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令（create|remove|export）" "null" 2 ;;
+               *)      _json_fail UNSUPPORTED "server node $nsub 未实现（可用: create|remove|export）" "null" 3 ;;
              esac ;;
       "")    _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)     _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
