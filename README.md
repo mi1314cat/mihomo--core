@@ -1,5 +1,7 @@
 # mihomo--core
 
+> 文档索引：[`docs/PROJECT.md`](docs/PROJECT.md) 项目与安装 · [`docs/PCC-INTEGRATION.md`](docs/PCC-INTEGRATION.md) 与 PCC 的契约与部署链 · [`docs/MAINTAINER.md`](docs/MAINTAINER.md) 维护清单与已知坑
+
 基于 [Mihomo Meta](https://github.com/MetaCubeX/mihomo) 的节点部署与分发面板。
 
 服务端负责建节点、合并配置、发分享；客户端负责拉分享、导入节点、选组出网。
