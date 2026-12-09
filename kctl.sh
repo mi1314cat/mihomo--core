@@ -15,6 +15,8 @@
 #   kctl.sh client remove      --source-id <ID> [--json]
 #   kctl.sh client check|apply [--json]
 #   kctl.sh server nodes       [--json]
+#   kctl.sh server node create --proto <gen-id> [--port N] [--domain D] [--timeout S] [--json]
+#   kctl.sh server node remove --name <片段名|tag> [--timeout S] [--json]
 #   kctl.sh service status|start|stop|restart [--json]
 #
 # --json 语义（V-35 修：此前这里解析了 flag 却**什么都不做**，属空操作）：
@@ -24,6 +26,8 @@
 #   只判退出码的调用方无需改动。
 #
 # 退出码：0 OK / 2 参数 / 3 不支持 / 4 不存在 / 5 冲突 / 6 权限 / 7 缺依赖 / 8 超时 / 1 内部
+#   ★ server node create/remove 按 PCC 契约走：CONFLICT=4、TIMEOUT=6
+#     （与上表的 4/6 语义不同，按命令区分；remove 找不到节点报 NOT_FOUND=4）。
 
 set -u
 set -o pipefail
@@ -421,8 +425,14 @@ print(json.dumps({
                            "reason": None if b(hc) else reason},
     "server.nodes":       {"supported": b(hs), "since": 1 if b(hs) else None,
                            "reason": None if b(hs) else "未安装服务端组件"},
-    "server.node.create": {"supported": False, "reason": "协议脚本为交互式，需上游参数化"},
-    "server.node.remove": {"supported": False, "reason": "需上游 node.sh delete <tag> 接入"},
+    # create：编排 all.sh --only <proto> --quick --self-sign，上游零改动。
+    # 协议名单直接读 all.sh 的 ALL_GEN_IDS，不维护第二份。
+    "server.node.create": {"supported": True, "since": 1,
+                           "note": "kctl 编排 all.sh --only --quick（上游零改动）；--proto 必填"},
+    # remove：走单协议面板菜单 3（delete_config）+ m_sync_reload，仓库里只有
+    # 这一条删除路径。vmess-*/ss 片段没有对应面板脚本 → 该节点返回 UNSUPPORTED(3)。
+    "server.node.remove": {"supported": True, "since": 1,
+                           "note": "编排 src/conf/<管理协议>.sh 面板菜单 3；vmess-*/ss 片段无面板脚本，返回 UNSUPPORTED"},
     "service.control":    {"supported": True, "since": 1},
     "share.list":         {"supported": False, "reason": "未实现"},
   },
@@ -819,6 +829,409 @@ PY
 )" "ok"
 }
 
+# ------------------------------------------------------------------ server node create/remove
+# 协议名单的唯一真源是 src/conf/all.sh 的 ALL_GEN_IDS（gen 名单）。这里保留一份
+# 同样的副本，只在 all.sh 读不出来时兜底；能读出时**一律以 all.sh 为准** ——
+# 上游零改动是这层适配的底线，两份名单漂移时以真源为准而不是以副本为准。
+M_NODE_PROTOS="reality reality-grpc reality-xhttp vmess-mkcp vmess-mekya cdn-v-ws cdn-v-grpc cdn-m-ws cdn-m-grpc cdn-t-ws cdn-t-grpc trojan trojan-grpc vmess-reality vmess-grpc trojan-tls vless-ws xhttp-tls xhttp-split xhttp-cdn hysteria2 tuicv5 anytls ss snell snell-v6 mieru sudoku"
+
+# 片段前缀（管理协议）→ 单协议面板脚本。删除**只能**走它们的「删除配置」菜单：
+# 这些脚本只接受 `add` 一个参数，delete_config 是纯交互函数（只读 stdin），
+# 仓库里没有 `del <编号>` 这种非交互入口。菜单 3 是删除（9 个面板已逐一核对），
+# 且删除后会调用 m_sync_reload + share_revoke_on_delete —— 证书回收、防火墙规则、
+# CDN 回源、客户端产物、分享链接都在那条路径里，kctl 不另写一套。
+_m_node_del_script() {  # $1=管理协议 → 脚本名（stdout）
+  case "$1" in
+    reality)   printf 'Reality.sh' ;;
+    trojan)    printf 'Trojan.sh' ;;
+    vless)     printf 'VLESS.sh' ;;
+    hysteria2) printf 'hysteria2.sh' ;;
+    tuicv5)    printf 'TUIC.sh' ;;
+    anytls)    printf 'AnyTLS.sh' ;;
+    snell)     printf 'Snell.sh' ;;
+    mieru)     printf 'Mieru.sh' ;;
+    sudoku)    printf 'Sudoku.sh' ;;
+    *)         printf '' ;;
+  esac
+}
+
+_m_node_gen_ids() {  # stdout: all.sh 的 ALL_GEN_IDS（空格分隔）
+  local allsh="$ROOT/src/conf/all.sh" ids=""
+  if [[ -f "$allsh" ]]; then
+    ids="$(sed -n 's/^ALL_GEN_IDS="\([^"]*\)".*/\1/p' "$allsh" | head -1)"
+  fi
+  printf '%s' "${ids:-$M_NODE_PROTOS}"
+}
+
+_m_node_frags() {  # stdout: config.d 里的片段名（不含目录），每行一个
+  local f
+  shopt -s nullglob
+  for f in "$CONFIGD_DIR"/*.yaml; do printf '%s\n' "${f##*/}"; done
+  shopt -u nullglob
+}
+
+# 端口是否已被占用 —— 监听中，或已被现有片段声明。
+# 必须两边都看：all.sh 的 next_port 也会把 config.d 里的旧端口算进 used，
+# 只查 ss 会漏掉"片段在、服务没起"这种现场，于是 all.sh 悄悄换到别的端口。
+_m_node_port_used() {  # $1=端口
+  local p="$1" f
+  ss -tulnH 2>/dev/null | grep -qE "[:.]${p}[[:space:]]" && return 0
+  shopt -s nullglob
+  for f in "$CONFIGD_DIR"/*.yaml; do
+    if awk -v p="$p" '
+        /^[[:space:]]*port:[[:space:]]*/ {
+          v=$2; gsub(/["\047]/, "", v)
+          if (v == p) { found=1; exit }
+          if (v ~ /^[0-9]+-[0-9]+$/) { split(v, a, "-"); if (a[1] <= p && p <= a[2]) { found=1; exit } }
+        }
+        END { exit(found ? 0 : 1) }' "$f"; then
+      shopt -u nullglob; return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+# 失败时 data 里的细节。全部交给 python 生成，避免手拼 JSON 被引号/换行打破。
+_m_node_errdata() {  # $1=proto $2=port $3=rc $4=node
+  python3 - "$@" <<'PY'
+import json, sys
+proto, port, rc, node = (sys.argv[1:5] + ["", "", "1", ""])[:4]
+print(json.dumps({
+    "protocol": proto or None,
+    "port": int(port) if port.isdigit() else None,
+    "exit_code": int(rc) if rc.lstrip("-").isdigit() else None,
+    "node": node or None,
+}, ensure_ascii=False))
+PY
+}
+
+# fragments → conf/config.yaml 的同步校验（删除/创建共用同一条判据）。
+# 输出 {"checked":bool,"missing":[{name,file}],"extra":[name]}：
+#   missing = 片段里有、config.yaml 里没有（创建后同步失败 / 删除后遗留）；
+#   extra   = config.yaml 里有、已无片段来源（删除后没同步下去）。
+_m_node_sync_check() {
+  python3 - "$CONFIGD_DIR" "$ROOT/conf/config.yaml" <<'PY'
+import glob, json, os, sys
+cdir, mainf = sys.argv[1:3]
+try:
+    import yaml
+except Exception:
+    print(json.dumps({"checked": False, "missing": [], "extra": []})); raise SystemExit
+def listeners(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for doc in yaml.safe_load_all(fh):
+                if isinstance(doc, dict):
+                    for l in (doc.get("listeners") or []):
+                        if isinstance(l, dict) and l.get("name") is not None:
+                            out.append(str(l["name"]))
+    except Exception:
+        pass
+    return out
+have = set(listeners(mainf))
+want = {}
+for f in sorted(glob.glob(os.path.join(cdir, "*.yaml"))):
+    for n in listeners(f):
+        want.setdefault(n, os.path.basename(f))
+print(json.dumps({
+    "checked": True,
+    "missing": [{"name": n, "file": want[n]} for n in want if n not in have],
+    "extra": sorted(n for n in have if n not in want),
+}, ensure_ascii=False))
+PY
+}
+
+cmd_server_node_create() {
+  local proto="" port="" domain="" timeout=240
+  while (( $# )); do
+    case "$1" in
+      --proto)   _need_value --proto "$#" "${2:-}";   proto="$2";   shift ;;
+      --port)    _need_value --port "$#" "${2:-}";    port="$2";    shift ;;
+      --domain)  _need_value --domain "$#" "${2:-}";  domain="$2";  shift ;;
+      --timeout) _need_value --timeout "$#" "${2:-}"; timeout="$2"; shift ;;
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（create 支持 --proto/--port/--domain/--timeout）" "null" 2 ;;
+    esac
+    shift
+  done
+
+  local ids; ids="$(_m_node_gen_ids)"
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（可用: $ids）" "null" 2
+  local ok=0 p
+  for p in $ids; do [[ "$p" == "$proto" ]] && { ok=1; break; }; done
+  [[ $ok -eq 1 ]] || _json_fail INVALID_ARGUMENT "不支持的协议: $proto（all.sh gen 名单: $ids）" "null" 2
+
+  if [[ -n "$port" ]]; then
+    [[ "$port" =~ ^[0-9]+$ ]] || _json_fail INVALID_ARGUMENT "端口必须是数字: $port" "null" 2
+    [[ "$port" -ge 1024 && "$port" -le 65535 ]] || \
+      _json_fail INVALID_ARGUMENT "端口必须在 1024-65535: $port" "null" 2
+  fi
+  if [[ -n "$domain" ]]; then
+    [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]] || \
+      _json_fail INVALID_ARGUMENT "--domain 不是合法域名: $domain" "null" 2
+  fi
+  [[ "$timeout" =~ ^[0-9]+$ && "$timeout" -gt 0 ]] || \
+    _json_fail INVALID_ARGUMENT "--timeout 必须是正整数: $timeout" "null" 2
+
+  local allsh="$ROOT/src/conf/all.sh"
+  [[ -d "$CONFIGD_DIR" ]] || _json_fail UNSUPPORTED "未安装服务端组件（无 $CONFIGD_DIR）" "null" 3
+  [[ -f "$allsh" ]] || _json_fail UNSUPPORTED "找不到 $allsh（服务端组件未安装？）" "null" 3
+
+  # 显式端口先自己判冲突：all.sh 的 next_port 在端口被占时**静默换随机端口**，
+  # 不拦的话会"成功"创建一个不在调用方指定端口上的节点。
+  if [[ -n "$port" ]] && _m_node_port_used "$port"; then
+    _json_fail CONFLICT "端口 $port 已被占用（监听中或已有片段声明）" \
+      "$(_m_node_errdata "$proto" "$port" 0 "")" 4
+  fi
+
+  # 记录创建前的片段清单（纯内存，不用临时文件 —— 也就没有 trap RETURN 的坑）
+  local -a before after
+  mapfile -t before < <(_m_node_frags)
+
+  local env_range=""; [[ -n "$port" ]] && env_range="$port-$port"
+  # --domain 的落点：Reality 系钉死 dest/SNI（--dest）；CDN 档位额外喂 CDN_DOMAIN。
+  # 自签证书链路的 SNI 由 all.sh 自己生成，--domain 不参与（见报告"已知限制"）。
+  local cdn_dom=""
+  case "$proto" in cdn-*|xhttp-cdn) cdn_dom="$domain" ;; esac
+  local -a args=(bash "$allsh" --only "$proto" --quick --self-sign)
+  [[ -n "$domain" ]] && args+=(--dest "$domain")
+
+  # all.sh 里有些生成器默认关着（要靠显式开关才开）。调用方点名要它时替它
+  # 打开 —— 都是 all.sh 文件头文档化的开关，不是改上游。vmess/ss 另有
+  # "没有单协议面板"的问题：能建，但 remove 会明确报 UNSUPPORTED。
+  _m_node_gate_env() {  # $1=proto → 形如 ALL_MKCP=1（空=不需要开关）
+    case "$1" in
+      vmess-mkcp|vmess-mekya)                      printf 'ALL_MKCP=1' ;;
+      vmess-reality|vmess-grpc|cdn-m-ws|cdn-m-grpc) printf 'ALL_VMESS=1' ;;
+      cdn-v-grpc|cdn-t-grpc)                       printf 'ALL_CDN_GRPC=1' ;;
+      ss)                                          printf 'ALL_PLAIN=1' ;;
+      *)                                           printf '' ;;
+    esac
+  }
+
+  local gate; gate="$(_m_node_gate_env "$proto")"
+  local -a genv=( SRV_ROOT="$ROOT" CONF_DIR="$CONFIGD_DIR" OUT_DIR="$ROOT/out"
+                  ALL_PORT_RANGE="$env_range" ALL_CERT_MODE=self
+                  NO_SHARE="${NO_SHARE:-1}" CDN_DOMAIN="$cdn_dom" )
+  [[ -n "$gate" ]] && genv+=("$gate")
+
+  local out rc
+  out="$( cd "$ROOT" && env "${genv[@]}" timeout "$timeout" "${args[@]}" 2>&1 )"; rc=$?
+
+  mapfile -t after < <(_m_node_frags)
+
+  # 差集 = 本次新建的片段。两边都来自同一个 glob（已按文件名排序），
+  # 用纯 bash 比对，不依赖 comm 的排序/本地化行为。
+  local created="" a b seen
+  for a in ${after[@]+"${after[@]}"}; do
+    seen=0
+    for b in ${before[@]+"${before[@]}"}; do
+      [[ "$a" == "$b" ]] && { seen=1; break; }
+    done
+    [[ $seen -eq 0 ]] && { created="$a"; break; }
+  done
+
+  if [[ -z "$created" ]]; then
+    # 没产出片段 = 没建成。把 all.sh 的结论行（跳过/失败/待回源）带回，别让
+    # 调用方猜；能分类的按契约分类（UNSUPPORTED/CONFLICT/TIMEOUT），分不了
+    # 才 INTERNAL。ANSI 颜色码先剥掉，否则 JSON 里全是 \u001b[…m。
+    local tail3 code=INTERNAL exitc=1
+    tail3="$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' \
+             | grep -E '跳过|失败|待回源|未找到|不支持|Error' | tail -3 \
+             | tr '\n' ' ' | cut -c1-400)"
+    [[ -z "$tail3" ]] && tail3="$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' \
+             | grep -v '^[[:space:]]*$' | tail -4 | tr '\n' ' ' | cut -c1-400)"
+    if [[ $rc -eq 124 ]]; then
+      code=TIMEOUT; exitc=6
+    elif printf '%s' "$out" | grep -qE '跳过.*(不支持|证书|无密钥|Reality|内核)'; then
+      code=UNSUPPORTED; exitc=3
+    elif printf '%s' "$out" | grep -qE '端口.*(占用|被占|in use)|address already in use'; then
+      code=CONFLICT; exitc=4
+    elif [[ $rc -eq 2 ]]; then
+      code=INVALID_ARGUMENT; exitc=2
+    fi
+    local why="all.sh 退出码 $rc"
+    [[ $rc -eq 0 ]] && why="all.sh 退出码 0 但没产出片段（该协议在本机被跳过，常见于缺真证书/内核不支持/未启用开关）"
+    _json_fail "$code" "创建失败：$why ${tail3:+| $tail3}" \
+      "$(_m_node_errdata "$proto" "$port" "$rc" "")" "$exitc"
+  fi
+
+  local frag="$CONFIGD_DIR/$created"
+  [[ -f "$frag" ]] || _json_fail INTERNAL "片段 $created 未落盘" \
+    "$(_m_node_errdata "$proto" "$port" "$rc" "$created")" 1
+
+  # 真实端口从片段里回填（--quick 自动分配时这是唯一真源）。端口可能是
+  # "数字" 或 "起-止"（Mieru 区间），统一交给 python 解析。
+  local payload
+  payload="$(python3 - "$frag" "$created" "$proto" <<'PY'
+import json, re, sys
+frag, created, proto = sys.argv[1:4]
+port = None
+try:
+    with open(frag, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = re.match(r'^\s*port:\s*"?([0-9]+)', line)
+            if m:
+                port = int(m.group(1)); break
+except OSError:
+    pass
+print(json.dumps({
+    "kernel": "mihomo",
+    "node": created[:-5] if created.endswith(".yaml") else created,
+    "protocol": proto,
+    "port": port,
+    "config": frag,
+}, ensure_ascii=False))
+PY
+)"
+  local real_port
+  real_port="$(printf '%s' "$payload" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("port"))' 2>/dev/null)"
+  if [[ -z "$real_port" || "$real_port" == "None" ]]; then
+    _json_fail INTERNAL "片段 $created 里读不到 port，无法回填真实端口" \
+      "$(_m_node_errdata "$proto" "$port" "$rc" "$created")" 1
+  fi
+  if [[ -n "$port" && "$real_port" != "$port" ]]; then
+    # 契约要求 --port 精确命中；没命中就如实报冲突（节点已按 real_port 建出，
+    # data 里带回去，调用方可以 remove 掉）。
+    _json_fail CONFLICT "端口 $port 未能占用，all.sh 实际分配到 $real_port（节点 $created 已按 $real_port 创建）" \
+      "$(printf '{"protocol":"%s","requested_port":%s,"actual_port":%s,"node":"%s"}' \
+          "$proto" "$port" "$real_port" "${created%.yaml}")" 4
+  fi
+
+  # 起来了没有：片段落盘 ≠ 生效。用 merge 的产物 conf/config.yaml 复核一遍
+  # （all.sh 末尾的 m_sync_reload 负责合并+严格校验+重载；它失败会回滚并退出 1）。
+  local chk
+  chk="$(_m_node_sync_check)"
+  local missing
+  missing="$(printf '%s' "$chk" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d.get("missing") or []))' 2>/dev/null)"
+  if [[ "${missing:-0}" != "0" ]]; then
+    _json_fail INTERNAL "节点片段已写入但未合并进 conf/config.yaml（m_sync_reload 未生效）" \
+      "$(printf '{"node":"%s","port":%s,"missing":%s}' "${created%.yaml}" "$real_port" \
+          "$(printf '%s' "$chk" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("missing") or [], ensure_ascii=False))' 2>/dev/null || printf '[]')"
+        )" 1
+  fi
+
+  emit "$payload" "created"
+}
+
+cmd_server_node_remove() {
+  local name="" timeout=240
+  while (( $# )); do
+    case "$1" in
+      --name)    _need_value --name "$#" "${2:-}";    name="$2";    shift ;;
+      --timeout) _need_value --timeout "$#" "${2:-}"; timeout="$2"; shift ;;
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（remove 支持 --name/--timeout）" "null" 2 ;;
+    esac
+    shift
+  done
+  [[ -n "$name" ]] || _json_fail INVALID_ARGUMENT "缺少 --name（片段名或 listener tag）" "null" 2
+  [[ "$name" != */* ]] || _json_fail INVALID_ARGUMENT "--name 不接受路径: $name" "null" 2
+  [[ "$timeout" =~ ^[0-9]+$ && "$timeout" -gt 0 ]] || \
+    _json_fail INVALID_ARGUMENT "--timeout 必须是正整数: $timeout" "null" 2
+  [[ -d "$CONFIGD_DIR" ]] || _json_fail UNSUPPORTED "未安装服务端组件（无 $CONFIGD_DIR）" "null" 3
+
+  # --name 可以是片段名（trojan-01[.yaml]）也可以是 listener tag（面板里显示的
+  # 节点名，可能和文件名不同 —— 例如 all.sh 的 vless-ws-01.yaml 里 listener 叫
+  # vless-wss-01）。tag 只能反查片段，删除仍以片段为最小单位。
+  local base="${name%.yaml}" frag=""
+  if [[ -f "$CONFIGD_DIR/$base.yaml" ]]; then
+    frag="$base.yaml"
+  else
+    local f
+    shopt -s nullglob
+    for f in "$CONFIGD_DIR"/*.yaml; do
+      if awk -v n="$base" '
+          { line=$0
+            sub(/^[[:space:]]*(-[[:space:]]*)?name:[[:space:]]*/, "", line)
+            gsub(/["\047[:space:]]/, "", line)
+            key=n; gsub(/["\047[:space:]]/, "", key)
+            if (line == key) found=1 }
+          END { exit(found ? 0 : 1) }' "$f"; then
+        frag="${f##*/}"; break
+      fi
+    done
+    shopt -u nullglob
+  fi
+  [[ -n "$frag" ]] || _json_fail NOT_FOUND \
+    "找不到节点: $name（既不是 config.d 里的片段名，也不是任何片段的 listener tag）" "null" 4
+
+  local stem="${frag%.yaml}" mproto="" idx=""
+  if [[ "$stem" =~ ^(.+)-([0-9]{2})$ ]]; then
+    mproto="${BASH_REMATCH[1]}"; idx="${BASH_REMATCH[2]}"
+  fi
+  local script=""
+  [[ -n "$mproto" ]] && script="$(_m_node_del_script "$mproto")"
+  if [[ -z "$script" || ! -f "$ROOT/src/conf/$script" ]]; then
+    # vmess-* / ss 就是这一类：片段前缀是 vmess/ss，但仓库里没有对应单协议
+    # 面板脚本，也没有 del 参数 —— 没有可靠的非交互删除入口，不猜、不假删。
+    _json_fail UNSUPPORTED \
+      "没有可用的非交互删除入口: 片段 $frag 的管理协议是 ${mproto:-<无法解析>}，仓库只提供单协议面板的交互式删除（无 del <编号> 参数）" \
+      "$(printf '{"node":"%s","protocol":null}' "$stem")" 3
+  fi
+
+  # 记下这个片段里的 listener 名 —— 删完要在 conf/config.yaml 里确认它们真的没了
+  local names_before
+  names_before="$(python3 - "$CONFIGD_DIR/$frag" <<'PY'
+import sys
+try:
+    import yaml
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
+        for doc in yaml.safe_load_all(fh):
+            if isinstance(doc, dict):
+                for l in (doc.get("listeners") or []):
+                    if isinstance(l, dict) and l.get("name") is not None:
+                        print(l["name"])
+except Exception:
+    pass
+PY
+)"
+
+  # 走仓库既有的删除路径：面板菜单 3 → delete_config → m_sync_reload →
+  # share_revoke_on_delete。TUIC / hysteria2 的 delete_config 额外要一次 y/N。
+  local payload="3\n$idx\n"
+  case "$mproto" in tuicv5|hysteria2) payload+="y\n" ;; esac
+  payload+="\n0\n"
+
+  local out rc
+  out="$( printf '%b' "$payload" \
+      | ( cd "$ROOT" && SRV_ROOT="$ROOT" timeout "$timeout" bash "$ROOT/src/conf/$script" 2>&1 ) )"; rc=$?
+
+  if [[ -f "$CONFIGD_DIR/$frag" ]]; then
+    local tail3; tail3="$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -4 | tr '\n' ' ' | cut -c1-400)"
+    _json_fail INTERNAL "删除未生效: $frag 仍在（面板退出码 $rc）：${tail3:-无输出}" \
+      "$(_m_node_errdata "" "" "$rc" "$stem")" 1
+  fi
+
+  # 同步校验：① 删掉的 listener 不许还留在 conf/config.yaml；
+  #            ② 其余片段必须都还在 config.yaml 里（回滚/半同步都能抓出来）。
+  # ★ $chk 走 argv 不走 stdin：heredoc 本身占着 stdin 当脚本源，再从 stdin
+  #   读 JSON 只会拿到 EOF（第一版就踩了，抛 JSONDecodeError 还把校验吞掉）。
+  local chk stale="" missing=""
+  chk="$(_m_node_sync_check)"
+  stale="$(python3 - "$names_before" "$chk" <<'PY'
+import json, sys
+names = [n for n in sys.argv[1].splitlines() if n]
+try:
+    d = json.loads(sys.argv[2] or "{}")
+except Exception:
+    d = {}
+extra = set(d.get("extra") or [])
+print(json.dumps([n for n in names if n in extra], ensure_ascii=False))
+PY
+)"
+  missing="$(printf '%s' "$chk" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("missing") or [], ensure_ascii=False))' 2>/dev/null || printf '[]')"
+  if [[ "$stale" != "[]" && "$stale" != "" ]] || [[ "$missing" != "[]" && "$missing" != "" ]]; then
+    _json_fail INTERNAL "节点片段已删除但配置未同步（m_sync_reload 未生效）" \
+      "$(printf '{"node":"%s","removed":true,"synced":false,"stale_listeners":%s,"missing":%s}' \
+          "$stem" "${stale:-[]}" "${missing:-[]}")" 1
+  fi
+
+  emit "$(printf '{"kernel":"mihomo","node":"%s","removed":true}' "$stem")" "removed"
+}
+
 # ------------------------------------------------------------------ server nodes
 cmd_server_nodes() {
   ROLE=server
@@ -920,7 +1333,14 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes) cmd_server_nodes ;;
-      node)  _json_fail UNSUPPORTED "server node create/remove 需要上游协议脚本参数化" "null" 3 ;;
+      node)  # 外层已 shift 一次：此时 $1 才是 node 的子命令（草稿误用了 $2）。
+             nsub="${1:-}"; shift || true
+             case "$nsub" in
+               create) cmd_server_node_create "$@" ;;
+               remove) cmd_server_node_remove "$@" ;;
+               "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令（create|remove）" "null" 2 ;;
+               *)      _json_fail UNSUPPORTED "server node $nsub 未实现（可用: create|remove）" "null" 3 ;;
+             esac ;;
       "")    _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)     _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;
     esac ;;
