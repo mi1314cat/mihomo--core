@@ -649,6 +649,113 @@ want() {  # 是否选中该协议
 # 修法不是改各协议脚本 (那 6 份都要动, 且会破坏它们自己的编号序列),
 # 而是让 all.sh 用管理协议名做文件名, listener 名保持不变 —— 单协议脚本
 # 于是既能列也能删。
+
+# =============================================================
+# kctl 非交互注入点（两个, 默认都关）
+# =============================================================
+# 只有 kctl.sh 的 `server node create --params` 会设它们。**不设时本文件的
+# 行为与改动前逐字一致** —— 交互菜单、批量生成、单协议面板都不经过这里。
+#
+# ① ALL_LISTEN_PORT="a-b"  服务端 listener 的端口写成**字符串区间**。
+#      mihomo 的 BaseOption.Port 是 string, 经 utils.NewUnsignedRanges 解析,
+#      由各自的 server 逐端口真切 socket (listener/inbound/base.go:68-84,
+#      listener/sing_hysteria2/server.go:247-262) —— **不需要 iptables**,
+#      也就不需要 DNAT 那一档。客户端产物仍写区间左端（单端口直连）。
+#      ⚠ 只改服务端片段里**独占一行**的 `port: <本次分配端口>`；
+#        xhttp-split 的 `port: "a,b"`（逗号列表）不在此列 —— 那种档位会
+#        明确失败, 而不是假装改上了。
+#
+# ② ALL_ENC_DECRYPTION / ALL_ENC_ENCRYPTION  vless 的会话加密。
+#      服务端 listener 写 decryption, 客户端产物写 encryption。两半由
+#      `mihomo generate vless-mlkem768|vless-x25519` 现场生成且**必须成对**
+#      （拧反/半对 = 整份配置不加载, 或客户端永远握不上）。
+#      mihomo 对未知键是**静默忽略**的（`mihomo -t` 照样通过）, 所以写入
+#      成功不算数 —— 由 kctl 回读落盘 YAML 复核。
+#
+# 两者都在**生成器把片段写完之后**作用于文件, 而不是在每个生成器里插分支:
+# 一份实现覆盖 9 个 vless 档位, 不给它们各加一个 if。
+
+# 把服务端片段里独占一行的 `port: <port>` 改写成 `port: "<a-b>"`。
+# $1=片段 $2=本次分配到的端口  返回: 0=改上了/无需改, 1=没找到(不许静默成功)
+m_apply_listen_range() {
+    local frag="$1" port="$2" rng="${ALL_LISTEN_PORT:-}"
+    [[ -n "$rng" ]] || return 0
+    [[ "$rng" == *-* ]] || return 0
+    [[ -f "$frag" ]] || return 1
+    if [[ ! "$rng" =~ ^[0-9]+-[0-9]+$ ]]; then
+        printf 'ALL_LISTEN_PORT=%s 不是 a-b 形式\n' "$rng" >&2
+        return 1
+    fi
+    # 区间必须从**本次真正分配到的端口**起步。all.sh 的 next_port 在端口被占时
+    # 会自己往后挪一格, 那样写进去的区间就和调用方要的不是同一段了 —— 这种
+    # "差一格"的假成功比直接失败难查得多, 所以在这里就断掉。
+    if [[ "${rng%%-*}" != "$port" ]]; then
+        printf '区间 %s 的起点 %s 与本次分配到的端口 %s 不一致（端口被占后内核会静默换端口）\n' \
+            "$rng" "${rng%%-*}" "$port" >&2
+        return 1
+    fi
+    python3 - "$frag" "$port" "$rng" <<'PY'
+import re, sys
+frag, port, rng = sys.argv[1:4]
+try:
+    with open(frag, encoding="utf-8") as fh:
+        lines = fh.read().splitlines(True)
+except OSError as e:
+    sys.stderr.write("读不到片段: %s\n" % e)
+    raise SystemExit(1)
+pat = re.compile(r"^(\s*)port:\s*%s\s*$" % re.escape(port))
+out, hit = [], 0
+for ln in lines:
+    m = pat.match(ln.rstrip("\n"))
+    if m and hit == 0:
+        out.append('%sport: "%s"%s' % (m.group(1), rng, "\n" if ln.endswith("\n") else ""))
+        hit = 1
+        continue
+    out.append(ln)
+if not hit:
+    # 找不到 = 本档位的 port 行不是独占一行（例如 xhttp-split 的 "a,b"）。
+    # 直接失败, 让 gen() 把节点判成"失败"并删掉半份产物 —— 绝不留下一个
+    # "面板说建了、其实还是单端口"的节点。
+    sys.stderr.write('片段里没有独占一行的 `port: %s`（本档位不支持端口区间）\n' % port)
+    raise SystemExit(1)
+with open(frag, "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+PY
+}
+
+# 在 vless 的 listener/proxy 条目里插一行会话加密字段。
+# $1=文件 $2=decryption|encryption $3=值
+#   插在 `type: vless` 那一行后面, 缩进跟随同一行（listeners 与 proxies 通用）。
+m_apply_vless_enc() {
+    local frag="$1" key="$2" val="$3"
+    [[ -n "$val" ]] || return 0
+    [[ -f "$frag" ]] || return 1
+    python3 - "$frag" "$key" "$val" <<'PY'
+import json, re, sys
+frag, key, val = sys.argv[1:4]
+try:
+    with open(frag, encoding="utf-8") as fh:
+        lines = fh.read().splitlines(True)
+except OSError as e:
+    sys.stderr.write("读不到文件: %s\n" % e)
+    raise SystemExit(1)
+typ = re.compile(r"^(\s*)type:\s*vless\s*$")
+out, hit = [], 0
+for ln in lines:
+    out.append(ln)
+    m = typ.match(ln.rstrip("\n"))
+    if m:
+        # json.dumps 出来的双引号标量同时也是合法 YAML（值里只有 base64url 与点）
+        out.append("%s%s: %s\n" % (m.group(1), key, json.dumps(val)))
+        hit += 1
+if not hit:
+    sys.stderr.write("文件里没有 `type: vless` 条目, 无法写入 %s\n" % key)
+    raise SystemExit(1)
+with open(frag, "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+PY
+}
+
 gen() {
     local proto="$1" label="$2" need_reality="$3" need_tls="$4" mproto="${5:-$1}"
     shift 4
@@ -747,6 +854,38 @@ gen() {
     # $3=源站片段 $4=客户端产物, 再往后才是调用方传的自定义参数。
     if "$bodyfn" "$idx" "$port" "$in_file" "$out_file" \
         ${bodyargs[@]+"${bodyargs[@]}"} 2>"$logf"; then
+        # ---- kctl 注入点（默认全关, 见函数定义处的说明）----
+        # 放在这里而不是生成器里: 一份实现覆盖全部档位; 失败时必须**删掉
+        # 半份产物并如实判失败** —— 否则就是一个"面板说建了、其实没写上"的
+        # 节点, 而 mihomo 对未知键静默忽略, 事后极难发现。
+        local injerr=""
+        if [[ -n "${ALL_LISTEN_PORT:-}" && "${ALL_LISTEN_PORT}" == *-* ]]; then
+            injerr="$(m_apply_listen_range "$in_file" "$port" 2>&1)" || {
+                rm -f "$in_file" "$out_file"
+                record "$label" "$port" "失败" \
+                    "端口区间 ${ALL_LISTEN_PORT} 未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
+                rm -f "$logf"
+                return
+            }
+        fi
+        if [[ -n "${ALL_ENC_DECRYPTION:-}" ]]; then
+            injerr="$(m_apply_vless_enc "$in_file" decryption "$ALL_ENC_DECRYPTION" 2>&1)" || {
+                rm -f "$in_file" "$out_file"
+                record "$label" "$port" "失败" \
+                    "decryption 未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
+                rm -f "$logf"
+                return
+            }
+        fi
+        if [[ -n "${ALL_ENC_ENCRYPTION:-}" ]]; then
+            injerr="$(m_apply_vless_enc "$out_file" encryption "$ALL_ENC_ENCRYPTION" 2>&1)" || {
+                rm -f "$in_file" "$out_file"
+                record "$label" "$port" "失败" \
+                    "客户端 encryption 未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
+                rm -f "$logf"
+                return
+            }
+        fi
         # CDN 档位若没配回源域名, 生成的节点**连不上** (Cloudflare 找不到
         # 源站)。但结果表标"成功"、提示又在一百多行之前, 用户完全看不出来
         # 这批节点是废的。这里如实标成"待回源", 让它在表里就露出来。

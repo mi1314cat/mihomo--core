@@ -15,7 +15,9 @@
 #   kctl.sh client remove      --source-id <ID> [--json]
 #   kctl.sh client check|apply [--json]
 #   kctl.sh server nodes       [--json]
-#   kctl.sh server node create --proto <gen-id> [--port N] [--domain D] [--timeout S] [--json]
+#   kctl.sh server node schema --proto <vless|hysteria2|tuic|gen-id> [--json]
+#   kctl.sh server node create --proto <gen-id|协议名> [--port N|"a-b"] [--domain D]
+#                              [--params '<json>'] [--timeout S] [--json]
 #   kctl.sh server node remove --name <片段名|tag> [--timeout S] [--json]
 #   kctl.sh server node export [--name <片段名|listener 名>] [--json]
 #   kctl.sh server node set-endpoint --name <片段名|listener 名> --server <域名> [--sni <域名>] [--port N] [--json]
@@ -439,11 +441,19 @@ cmd_capabilities() {
   else
     u_ok="true"
   fi
+  # schema / create --params 的前置：src/conf/all.sh（档位名单与 gen 行的真源）。
+  # 缺它就既导不出字段表、也调用不了生成器 —— 两个命令一律如实报 false。
+  local al_ok="false" al_reason=""
+  if [[ -f "$ROOT/src/conf/all.sh" ]]; then al_ok="true"; else al_reason="缺少 src/conf/all.sh（服务端组件未安装？）"; fi
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" \
-                          "$has_configd" "$has_bin" "$has_pyyaml" "$u_ok" "$u_reason" <<'PY'
+                          "$has_configd" "$has_bin" "$has_pyyaml" "$u_ok" "$u_reason" \
+                          "$al_ok" "$al_reason" <<'PY'
 import json, sys
-role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml, uok, ureason = sys.argv[1:13]
+role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml, uok, ureason, \
+    alok, alreason = sys.argv[1:15]
 b = lambda s: s == "true"
+al_ok = b(alok)
+al_reason = alreason or None
 # 两条新命令的门控逐项对齐实现里的真实闸门（cmd_server_config_validate /
 # cmd_server_node_export），不另写一套判据。
 v_ok = b(hcd) and b(hbin)
@@ -480,7 +490,41 @@ print(json.dumps({
     # create：编排 all.sh --only <proto> --quick --self-sign，上游零改动。
     # 协议名单直接读 all.sh 的 ALL_GEN_IDS，不维护第二份。
     "server.node.create": {"supported": True, "since": 1,
-                           "note": "kctl 编排 all.sh --only --quick（上游零改动）；--proto 必填"},
+                           "fields_source": "server node schema",
+                           "protocols": ["vless", "hysteria2", "tuic"],
+                           "note": "kctl 编排 all.sh --only --quick；--proto 必填（gen 档位名或 schema 协议名）"},
+    # create --params：R2-2 新增。PCC 的 node_schema.create_supported() 认的是
+    # **这一条**（不是上面那条）—— 只声明 server.node.create 而漏了这条，面板
+    # 会认为内核不收 --params 并直接拒绝建节点。
+    #   receipt = 回执里一定会出现的键；read_back_verify = 每个新字段都回读落盘
+    #   YAML 复核（mihomo 对未知键静默忽略，`mihomo -t` 照样通过）。
+    "server.node.create.params": (
+        {"supported": b(hs) and al_ok, "since": 2, "json": True,
+         "protocols": ["vless", "hysteria2", "tuic"],
+         "fields": {"vless": ["port", "enc"], "hysteria2": ["port"], "tuic": ["port"]},
+         "params_only_keys": ["domain"],
+         "flags_override_params": ["port", "domain"],
+         "port_range": {"min": 1024, "max": 65535, "max_span": 200,
+                        "native": True,
+                        "iptables": False},
+         "enc": {"protocols": ["vless"], "default": False,
+                 "keygen": ["mihomo generate vless-mlkem768",
+                            "mihomo generate vless-x25519"],
+                 "writes": ["listener.decryption", "client.encryption"]},
+         "receipt": ["used_defaults", "effective", "overridden_by_flags",
+                     "verified", "client_config"],
+         "read_back_verify": True,
+         "reason": None if (b(hs) and al_ok) else al_reason}
+        if (b(hs) and al_ok) else
+        {"supported": False, "since": None, "reason": al_reason}),
+    # schema：字段表真源（只读）。没有 src/conf/all.sh 就连 gen 名单都读不出，
+    # 所以前置就是它 —— 与 cmd_server_node_schema 里的闸门同一个判据。
+    "server.node.schema": ({"supported": True, "since": 2, "json": True,
+                            "protocols": ["vless", "hysteria2", "tuic"],
+                            "note": "字段名与 create --params 的键同源；port 带 range:true（允许 a-b 区间）",
+                            "argv": ["--proto", "--json"]}
+                           if al_ok else
+                           {"supported": False, "reason": al_reason}),
     # remove：走单协议面板菜单 3（delete_config）+ m_sync_reload，仓库里只有
     # 这一条删除路径。vmess-*/ss 片段没有对应面板脚本 → 该节点返回 UNSUPPORTED(3)。
     "server.node.remove": {"supported": True, "since": 1,
@@ -1031,34 +1075,458 @@ print(json.dumps({
 PY
 }
 
+# ------------------------------------------------------------------ 字段表 / 参数层
+# 契约: handoff/design-2026-12-12/R2-CONTRACT.md §2
+#
+# 本轮接通的**最小**协议集（标题写的就是"最小 schema"）：
+#   vless（enc + port） / hysteria2（port） / tuic（port）
+# 其它协议一律 UNSUPPORTED(3) + 可用清单 —— **不列没接通的**（§0.3 能力表不许撒谎）。
+_m_node_schema_protos() { printf 'vless hysteria2 tuic'; }
+
+# 档位（gen id）→ 管理协议名。真源是 all.sh 的
+#   gen <id> "标签" <reality> <tls> <管理协议> <生成函数>
+# 现读现算，不另存第二份表（表会随上游增删而漂移）。
+_m_node_gen_mproto() {  # $1=gen id → 管理协议名（空=不认识）
+  local allsh="$ROOT/src/conf/all.sh"
+  [[ -f "$allsh" ]] || return 1
+  python3 - "$allsh" "$1" <<'PY'
+import re, sys
+path, want = sys.argv[1:3]
+pat = re.compile(r'^\s*gen\s+(\S+)\s+"[^"]*"\s+\d\s+\d\s+(\S+)')
+with open(path, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        m = pat.match(line)
+        if m and m.group(1) == want:
+            print(m.group(2))
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# 管理协议 → mihomo listener 的 `type`（内核自己的类型名）。
+# 注意 reality 系的管理协议叫 reality，但 listener 的 type 就是 vless ——
+# enc/decryption 只认 vless，写成 reality 就永远开不了。
+_m_node_listener_type() {  # $1=管理协议 → 空=不认识
+  case "$1" in
+    reality|vless) printf 'vless' ;;
+    trojan)        printf 'trojan' ;;
+    vmess)         printf 'vmess' ;;
+    hysteria2)     printf 'hysteria2' ;;
+    tuicv5)        printf 'tuic' ;;
+    anytls)        printf 'anytls' ;;
+    ss)            printf 'shadowsocks' ;;
+    snell)         printf 'snell' ;;
+    mieru)         printf 'mieru' ;;
+    sudoku)        printf 'sudoku' ;;
+    *)             printf '' ;;
+  esac
+}
+
+# schema 的协议名 → 默认档位。PCC 调 create 时传的是**协议名**（它按 schema
+# 的字段表索引），而 all.sh 只认档位；不给这个映射，面板建节点会直接
+# "不支持的协议: vless"。回执里用 proto_alias 如实写出实际档位。
+_m_node_proto_alias() {  # $1=schema 协议名 → 默认 gen 档位
+  case "$1" in
+    vless)     printf 'vless-ws' ;;   # TLS+WS：不需要 Reality 密钥，自签即可用
+    hysteria2) printf 'hysteria2' ;;
+    tuic)      printf 'tuicv5' ;;
+    *)         printf '' ;;
+  esac
+}
+
+# 端口：单个 `1024-65535`，或区间 `a-b`（1024<=a<=b<=65535 且 b-a<=200）。
+# 跨度上限的理由与 hy2 面板 hop_validate_range 同源：mihomo 的 BaseOption.Port
+# 会**逐端口真切 socket**（listener/inbound/base.go），200 个端口就是 200 个
+# socket/fd。区间**不碰 iptables** —— 内核自己监听，不是 DNAT。
+_m_node_port_check() {  # $1=值 → 0=通过；失败时 stdout 是原因
+  local v="$1"
+  if [[ "$v" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}"
+    (( a >= 1024 && a <= 65535 )) || { printf '区间左端 %s 必须在 1024-65535' "$a"; return 1; }
+    (( b >= 1024 && b <= 65535 )) || { printf '区间右端 %s 必须在 1024-65535' "$b"; return 1; }
+    (( a <= b )) || { printf '区间倒置：左端 %s > 右端 %s' "$a" "$b"; return 1; }
+    (( b - a <= 200 )) || {
+      printf '区间跨度过大：%s-%s 跨 %s 个端口，上限 200（每个端口一个 socket）' \
+        "$a" "$b" "$(( b - a ))"; return 1; }
+    return 0
+  fi
+  if [[ "$v" =~ ^[0-9]+$ ]]; then
+    (( v >= 1024 && v <= 65535 )) || { printf '端口必须在 1024-65535: %s' "$v"; return 1; }
+    return 0
+  fi
+  printf '端口必须是数字或 a-b 区间: %s' "$v"
+  return 1
+}
+
+_m_node_port_members() {  # $1=端口或区间 → 每行一个端口
+  local v="$1"
+  if [[ "$v" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    seq "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    printf '%s\n' "$v"
+  fi
+}
+
+_m_node_is_range() { [[ "$1" == *-* ]]; }
+
+# --params（JSON 对象）→ 逐字段 TSV。**所有校验都在调内核之前**（契约 §2.3）:
+#   未知键 / 类型错 / 该协议不认这个键 → INVALID_ARGUMENT(2) + data.field。
+# 输出:  FIELD<TAB>name<TAB>value（bool 已规范化成 1/0）
+#        ERR<TAB>field<TAB>message  + 退出码 2
+_m_node_params_parse() {  # $1=json $2=listener type
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+raw, ltype = sys.argv[1:3]
+
+# 字段 → 适用协议（"all" = 全部 listener；"vless" = 只有 vless listener）。
+# 这就是 schema 那张表的**同一份**判据：schema 列出来的字段这里必须能收，
+# schema 没列的这里必须拒 —— 两边不许各自漂移。
+ALLOWED = {"port": "all", "enc": "vless", "domain": "all"}
+
+
+def fail(field, msg):
+    print("ERR\t%s\t%s" % (field or "", msg))
+    raise SystemExit(2)
+
+
+try:
+    d = json.loads(raw)
+except Exception as e:                                      # noqa: BLE001
+    fail("params", "--params 不是合法 JSON: %s" % e)
+if not isinstance(d, dict):
+    fail("params", "--params 必须是 JSON 对象（{字段: 值}）")
+
+out = []
+for k, v in d.items():
+    key = str(k)
+    if key not in ALLOWED:
+        fail(key, "未知字段 `%s`（本协议可用: %s）"
+             % (key, ", ".join(sorted(ALLOWED))))
+    if ALLOWED[key] == "vless" and ltype != "vless":
+        fail(key, "字段 `%s` 只适用于 vless（当前 listener 类型: %s）"
+             % (key, ltype or "?"))
+    if key == "enc":
+        if isinstance(v, bool):
+            out.append(("enc", "1" if v else "0"))
+        elif isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0"):
+            out.append(("enc", "1" if v.strip().lower() in ("true", "1") else "0"))
+        else:
+            fail("enc", "enc 必须是布尔值 true/false，收到 %r" % (v,))
+    elif key == "port":
+        if isinstance(v, bool) or not isinstance(v, (int, str)):
+            fail("port", 'port 必须是数字或 "a-b" 区间字符串，收到 %r' % (v,))
+        s = str(v).strip()
+        if not s:
+            fail("port", "port 不能为空（要么给数字/区间，要么整项不传＝内核自挑）")
+        out.append(("port", s))
+    else:                                                   # domain
+        out.append((key, "" if v is None else str(v).strip()))
+
+for k, v in out:
+    print("FIELD\t%s\t%s" % (k, v))
+PY
+}
+
+# enc=true 的密钥材料：**只认内核自己的命令**（契约 §2.2）。
+#   `mihomo generate vless-mlkem768` / `vless-x25519` 会打印一段
+#     ----------------------- Lazy-Config -----------------------
+#     [Server] decryption: "mlkem768x25519plus.native.600s.<...>"
+#     [Client] encryption: "mlkem768x25519plus.native.0rtt.<...>"
+#   ★ 实测（RN 2026-12-12）: `mihomo generate <不存在的子命令>` 的**退出码是 0
+#     且没有输出** —— 所以别看 rc，必须解析出两半才算成功。拿不到就
+#     UNSUPPORTED(3)+reason，绝不自己编串、绝不静默降级成明文。
+# 输出: DEC<TAB>值 / ENC<TAB>值 / METHOD<TAB>vless-mlkem768|vless-x25519
+_m_node_enc_material() {  # 0=成功；失败时 stdout 是 reason
+  local b out method dec enc
+  if ! b="$(bin_path)"; then
+    printf '找不到 mihomo 二进制（generate 子命令不可用）'
+    return 1
+  fi
+  for method in vless-mlkem768 vless-x25519; do
+    out="$("$b" generate "$method" 2>/dev/null)" || out=""
+    [[ -n "$out" ]] || continue
+    # ★ 取第一行不用 `| head -1`：本文件开着 pipefail，head 拿到第一行就退出,
+    #   上游 sed 还在写就吃 SIGPIPE(141)，整条管道变成失败 —— 表现是"偶尔拿不到
+    #   密钥", 极难复现。awk 'NR==1' 会读完输入，不会让上游吃信号。
+    dec="$(printf '%s\n' "$out" | sed -n 's/^\[Server\][[:space:]]*decryption:[[:space:]]*//p' \
+           | awk 'NR==1' | sed 's/^"//; s/"$//')"
+    enc="$(printf '%s\n' "$out" | sed -n 's/^\[Client\][[:space:]]*encryption:[[:space:]]*//p' \
+           | awk 'NR==1' | sed 's/^"//; s/"$//')"
+    # 两半都必须像真的（内核自己拼的串一律以 mlkem768x25519plus. 开头）。
+    if [[ "$dec" == mlkem768x25519plus.* && "$enc" == mlkem768x25519plus.* ]]; then
+      printf 'METHOD\t%s\nDEC\t%s\nENC\t%s\n' "$method" "$dec" "$enc"
+      return 0
+    fi
+  done
+  printf '内核 `%s generate vless-mlkem768|vless-x25519` 没有输出可用的密钥对（内核版本可能太老）' \
+    "$b"
+  return 1
+}
+
+# ------------------------------------------------------------------ server node schema
+# `kctl.sh server node schema --proto <p> [--json]`
+# 只读、无副作用。字段形状对齐 xray/sing-box：
+#   {name,label,type,default,required,group,help,values?,show_if?,advanced?}
+# 另外这里是 mihomo 自己的两个附加键：
+#   port.range = true  —— PCC 据此放开 `a-b`（PCC §4.1 is_range_port 认的就是它）
+#   enc 只有 vless 有；type=bool
+cmd_server_node_schema() {
+  local proto=""
+  while (( $# )); do
+    case "$1" in
+      --proto) _need_value --proto "$#" "${2:-}"; proto="$2"; shift ;;
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server node schema --proto <p> --json）" \
+           '{"field":"proto"}' 2 ;;
+    esac
+    shift
+  done
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT \
+    "缺少 --proto（可用: $(_m_node_schema_protos)）" '{"field":"proto"}' 2
+
+  local allsh="$ROOT/src/conf/all.sh"
+  [[ -f "$allsh" ]] || _json_fail UNSUPPORTED \
+    "找不到 $allsh（服务端组件未安装？）" '{"reason":"no_all_sh"}' 3
+
+  # 入参既可以是协议名（vless/hysteria2/tuic，PCC 用这个），也可以是档位
+  # （vless-ws/hysteria2/tuicv5，命令行用这个）—— 两者都能解析到 listener 类型。
+  local ltype="" fam="" mproto=""
+  if [[ " $(_m_node_schema_protos) " == *" $proto "* ]]; then
+    fam="$proto"
+    case "$proto" in
+      vless)     ltype="vless" ;;
+      hysteria2) ltype="hysteria2" ;;
+      tuic)      ltype="tuic" ;;
+    esac
+  else
+    mproto="$(_m_node_gen_mproto "$proto" 2>/dev/null)" || mproto=""
+    if [[ -n "$mproto" ]]; then
+      ltype="$(_m_node_listener_type "$mproto")"
+      case "$ltype" in
+        vless)     fam="vless" ;;
+        hysteria2) fam="hysteria2" ;;
+        tuic)      fam="tuic" ;;
+        *)         fam="" ;;
+      esac
+    fi
+  fi
+  if [[ -z "$fam" ]]; then
+    local genids; genids="$(_m_node_gen_ids)"
+    _json_fail UNSUPPORTED \
+      "协议 $proto 的字段表尚未接通（本轮只做了 $(_m_node_schema_protos)；create 仍可用 gen 档位名: $genids）" \
+      "$(python3 -c 'import json,sys; print(json.dumps({"field":"proto","value":sys.argv[1],"protocols":sys.argv[2].split()}, ensure_ascii=False))' \
+          "$proto" "$(_m_node_schema_protos)")" 3
+  fi
+
+  # ---- gen / proto_alias: 字段表必须自己讲清"传进来的协议名会被换成哪个档位" ----
+  # 这张表是 PCC 照画的，schema 不说、面板就没法说：用户看到 `vless`，实际建出来
+  # 是 `vless-ws` 形态（TLS+WS），这是必须提前讲明的差异。
+  # 取值**只从 _m_node_proto_alias 取**（create 用的是同一个函数），不手抄第二份。
+  local gen="" proto_alias="false"
+  if [[ " $(_m_node_schema_protos) " == *" $proto "* ]]; then
+    gen="$(_m_node_proto_alias "$proto")"
+    [[ -n "$gen" ]] || _json_fail INTERNAL \
+      "协议名 $proto 的默认档位映射为空（_m_node_proto_alias 与 _m_node_schema_protos 漂移了？）" \
+      '{"field":"proto"}' 1
+    proto_alias="true"
+  else
+    # 传的是档位名: 内核没有做任何映射，gen 就是它自己
+    gen="$proto"
+  fi
+
+  emit "$(python3 - "$fam" "$proto" "$ltype" "$gen" "$proto_alias" <<'PY'
+import json, sys
+fam, requested, ltype, gen, proto_alias = sys.argv[1:6]
+proto_alias = proto_alias == "true"
+
+LABEL = {"vless": "VLESS", "hysteria2": "Hysteria2", "tuic": "TUIC v5"}
+
+FIELDS = []
+
+
+def fld(name, label, typ, default=None, required=False, group="basic",
+        help="", values=None, show_if=None, advanced=False, **extra):
+    f = {"name": name, "label": label, "type": typ,
+         "default": default, "required": required, "group": group,
+         "help": help}
+    if values is not None:
+        f["values"] = values
+    if show_if:
+        f["show_if"] = show_if
+    if advanced:
+        f["advanced"] = True
+    f.update(extra)
+    FIELDS.append(f)
+
+
+# ---- port：三种协议都有，且都支持区间 --------------------------------
+fld("port", "监听端口", "port",
+    help="单个端口（1024-65535）或区间 \"a-b\"（1024<=a<=b<=65535、跨度<=200）。"
+         "留空 = 内核自己从空闲端口里挑一个（回执 effective.port 会写真值）。"
+         "区间是 mihomo **内核原生**的多端口监听（BaseOption.Port → "
+         "NewUnsignedRanges，逐端口真 listening），不写 iptables/DNAT。",
+    range=True)
+
+# ---- enc：只有 vless ------------------------------------------------
+if fam == "vless":
+    fld("enc", "后量子会话加密 (ENC)", "bool", default=False,
+        group="advanced", advanced=True,
+        help="true = 用内核自己的命令（mihomo generate vless-mlkem768，退而 "
+             "vless-x25519）现场生成一对密钥：服务端 listener 写 decryption、"
+             "客户端产物写 encryption。两半必须成对，拧反会整份配置不加载。"
+             "内核命令不可用时返回 UNSUPPORTED(3)，不会退回明文。"
+             "与 Reality 组合未做真机握手验证。")
+
+data = {
+    "kernel": "mihomo",
+    "proto": fam,
+    "requested_proto": requested,
+    "protocol_label": LABEL.get(fam, fam.upper()),
+    "listener_type": ltype,
+    # ★ gen: 用这个协议名建节点时**真正落盘的档位名**（= all.sh 的 gen id）。
+    #   proto_alias=true 表示"传进来的是协议名、内核做了映射"（vless→vless-ws）；
+    #   false 表示传进来的本来就是档位名（例如 --proto reality），没有映射。
+    #   两者都来自 kctl.sh 的 _m_node_proto_alias（create 用的是同一个函数）。
+    "gen": gen,
+    "proto_alias": proto_alias,
+    "protocols": ["vless", "hysteria2", "tuic"],
+    "fields": FIELDS,
+    # create 命令行层的键（不进字段表：它们是 --proto 之外的 flag）
+    "params_only_keys": ["domain"],
+    "generated": ["decryption", "encryption"] if fam == "vless" else [],
+    "excluded": [
+        {"name": "up", "reason": "hysteria2 服务端限速（Brutal）本轮未接 --params，"
+                                 "只有交互面板能设"},
+        {"name": "hop", "reason": "端口跳变有两档（内核原生区间 / iptables DNAT），"
+                                  "本轮只接了原生区间这一档（port=a-b）"},
+    ],
+    "meta": {
+        "schema": 1,
+        "source": {
+            "ports": "listener/inbound/base.go:68-84（BaseOption.Port → "
+                     "utils.NewUnsignedRanges，逐端口 Listen）",
+            "keys": "mihomo generate vless-mlkem768|vless-x25519 的 "
+                    "[Server] decryption / [Client] encryption 两行",
+            "gen_ids": "src/conf/all.sh 的 ALL_GEN_IDS 与 gen 行（现读，不手抄）",
+        },
+        "range": {"min": 1024, "max": 65535, "max_span": 200},
+        "verified": ["read_back_fragment", "read_back_client", "read_back_merged"],
+        # 同值的第二份落点: PCC 的 node_schema.get() 只透传 data 里的
+        # kernel/protocols/protocol_label/fields/presets/meta 这几个键，
+        # 顶层新键会被它丢掉。放进 meta 才能到面板（值在这里生成一次，
+        # 两处引用同一个变量，不是两套数据）。
+        "gen": gen,
+        "proto_alias": proto_alias,
+    },
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "ok"
+}
+
 cmd_server_node_create() {
-  local proto="" port="" domain="" timeout=240
+  local proto="" port="" domain="" timeout=240 params_raw="" has_params=0
+  local h_port=0 h_domain=0
   while (( $# )); do
     case "$1" in
       --proto)   _need_value --proto "$#" "${2:-}";   proto="$2";   shift ;;
-      --port)    _need_value --port "$#" "${2:-}";    port="$2";    shift ;;
-      --domain)  _need_value --domain "$#" "${2:-}";  domain="$2";  shift ;;
+      --port)    _need_value --port "$#" "${2:-}";    port="$2"; h_port=1; shift ;;
+      --domain)  _need_value --domain "$#" "${2:-}";  domain="$2"; h_domain=1; shift ;;
+      --params)  _need_value --params "$#" "${2:-}";  params_raw="$2"; has_params=1; shift ;;
       --timeout) _need_value --timeout "$#" "${2:-}"; timeout="$2"; shift ;;
       "") ;;
-      *) _json_fail INVALID_ARGUMENT "未知参数: $1（create 支持 --proto/--port/--domain/--timeout）" "null" 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（create 支持 --proto/--port/--domain/--params/--timeout）" "null" 2 ;;
     esac
     shift
   done
 
   local ids; ids="$(_m_node_gen_ids)"
-  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（可用: $ids）" "null" 2
-  local ok=0 p
-  for p in $ids; do [[ "$p" == "$proto" ]] && { ok=1; break; }; done
-  [[ $ok -eq 1 ]] || _json_fail INVALID_ARGUMENT "不支持的协议: $proto（all.sh gen 名单: $ids）" "null" 2
+  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（可用: $ids）" '{"field":"proto"}' 2
+
+  # --proto 接受两种写法：
+  #   ① gen 档位名（vless-ws / hysteria2 / tuicv5 …）—— 历史形态，不变；
+  #   ② schema 的协议名（vless / hysteria2 / tuic）—— PCC 按字段表索引传的是
+  #      这个。映射到默认档位，回执里 proto_alias 如实写实际用了哪个档位。
+  local gen_ok=0 p
+  for p in $ids; do [[ "$p" == "$proto" ]] && { gen_ok=1; break; }; done
+  local proto_gen="$proto" proto_alias=""
+  if [[ $gen_ok -eq 0 ]]; then
+    proto_alias="$(_m_node_proto_alias "$proto")"
+    [[ -n "$proto_alias" ]] || _json_fail INVALID_ARGUMENT \
+      "不支持的协议: $proto（可用协议名: $(_m_node_schema_protos)；或 gen 档位: $ids）" \
+      '{"field":"proto"}' 2
+    gen_ok=0
+    for p in $ids; do [[ "$p" == "$proto_alias" ]] && { gen_ok=1; break; }; done
+    [[ $gen_ok -eq 1 ]] || _json_fail UNSUPPORTED \
+      "协议名 $proto 对应的默认档位 $proto_alias 不在 all.sh 的 gen 名单里（内核档位被裁剪？）" \
+      '{"field":"proto"}' 3
+    proto_gen="$proto_alias"
+  fi
+
+  # listener 类型：enc 只对 vless 有意义，端口区间对全部 listener 都合法，
+  # 但档位认不出来就不敢往下走（否则 enc 会被写到一个没有 vless 的片段里）。
+  local mproto ltype
+  mproto="$(_m_node_gen_mproto "$proto_gen" 2>/dev/null)" || mproto=""
+  ltype="$(_m_node_listener_type "${mproto:-}")"
+
+  # ---- --params：全部校验在调内核之前 ----
+  local -a given=()  # 本次**显式**给的字段名（含 flag）
+  local p_port p_enc p_domain
+  if [[ $has_params -eq 1 ]]; then
+    local pv rc_p=0
+    pv="$(_m_node_params_parse "$params_raw" "$ltype")"; rc_p=$?
+    if [[ $rc_p -ne 0 ]]; then
+      local efield emsg
+      efield="$(printf '%s\n' "$pv" | awk -F'\t' '$1=="ERR"{print $2; exit}')"
+      emsg="$(printf '%s\n' "$pv" | awk -F'\t' '$1=="ERR"{print $3; exit}')"
+      _json_fail INVALID_ARGUMENT "${emsg:---params 不合法}" \
+        "$(python3 -c 'import json,sys; print(json.dumps({"field":sys.argv[1] or None,"source":"params"}, ensure_ascii=False))' "$efield")" 2
+    fi
+    local _k _name _val
+    # python 输出三列：FIELD<TAB>name<TAB>value（值里不会有 TAB —— port/enc/
+    # domain 三个字段都不含空白）。
+    while IFS=$'\t' read -r _k _name _val; do
+      [[ "$_k" == "FIELD" ]] || continue
+      case "$_name" in
+        port)   p_port="$_val";   given+=(port) ;;
+        enc)    p_enc="$_val";    given+=(enc) ;;
+        domain) p_domain="$_val"; given+=(domain) ;;
+      esac
+    done < <(printf '%s\n' "$pv")
+  fi
+
+  # ---- 简写旗标覆盖 params 同名字段（契约 §2.3）----
+  # 旗标优先：--port/--domain 给了就以旗标为准，params 里的同名字段被记进
+  # overridden_by_flags 如实回执（不静默丢弃，也不偷偷取 params 的值）。
+  local -a overridden=()
+  if [[ $h_port -eq 1 ]]; then
+    [[ " ${given[*]:-} " == *" port "* ]] && overridden+=(port)
+  elif [[ -n "${p_port:-}" ]]; then
+    port="$p_port"
+  fi
+  if [[ $h_domain -eq 1 ]]; then
+    [[ " ${given[*]:-} " == *" domain "* ]] && overridden+=(domain)
+  elif [[ -n "${p_domain:-}" ]]; then
+    domain="$p_domain"
+  fi
+  # enc 没有简写旗标，所以只可能来自 params
+  local enc_want=0 enc_set=0
+  if [[ " ${given[*]:-} " == *" enc "* ]]; then
+    enc_set=1
+    [[ "${p_enc:-0}" == "1" ]] && enc_want=1
+  fi
 
   if [[ -n "$port" ]]; then
-    [[ "$port" =~ ^[0-9]+$ ]] || _json_fail INVALID_ARGUMENT "端口必须是数字: $port" "null" 2
-    [[ "$port" -ge 1024 && "$port" -le 65535 ]] || \
-      _json_fail INVALID_ARGUMENT "端口必须在 1024-65535: $port" "null" 2
+    local pwhy
+    if ! pwhy="$(_m_node_port_check "$port")"; then
+      _json_fail INVALID_ARGUMENT "$pwhy" \
+        "$(python3 -c 'import json,sys; print(json.dumps({"field":"port","reason":sys.argv[1],"value":sys.argv[2]}, ensure_ascii=False))' \
+            "$pwhy" "$port")" 2
+    fi
   fi
   if [[ -n "$domain" ]]; then
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]] || \
-      _json_fail INVALID_ARGUMENT "--domain 不是合法域名: $domain" "null" 2
+      _json_fail INVALID_ARGUMENT "--domain 不是合法域名: $domain" '{"field":"domain"}' 2
   fi
   [[ "$timeout" =~ ^[0-9]+$ && "$timeout" -gt 0 ]] || \
     _json_fail INVALID_ARGUMENT "--timeout 必须是正整数: $timeout" "null" 2
@@ -1067,23 +1535,66 @@ cmd_server_node_create() {
   [[ -d "$CONFIGD_DIR" ]] || _json_fail UNSUPPORTED "未安装服务端组件（无 $CONFIGD_DIR）" "null" 3
   [[ -f "$allsh" ]] || _json_fail UNSUPPORTED "找不到 $allsh（服务端组件未安装？）" "null" 3
 
-  # 显式端口先自己判冲突：all.sh 的 next_port 在端口被占时**静默换随机端口**，
-  # 不拦的话会"成功"创建一个不在调用方指定端口上的节点。
-  if [[ -n "$port" ]] && _m_node_port_used "$port"; then
-    _json_fail CONFLICT "端口 $port 已被占用（监听中或已有片段声明）" \
-      "$(_m_node_errdata "$proto" "$port" 0 "")" 4
+  # ---- enc：密钥只能用内核自己的命令现生成（契约 §2.2）----
+  local enc_method="" enc_dec="" enc_enc=""
+  if [[ $enc_want -eq 1 ]]; then
+    if [[ "$ltype" != "vless" ]]; then
+      _json_fail INVALID_ARGUMENT \
+        "enc 只适用于 vless（档位 $proto_gen 的 listener 类型是 ${ltype:-未知}）" \
+        '{"field":"enc"}' 2
+    fi
+    local em rc_e=0
+    em="$(_m_node_enc_material)"; rc_e=$?
+    if [[ $rc_e -ne 0 ]]; then
+      _json_fail UNSUPPORTED "无法生成 VLESS 会话加密密钥: $em" \
+        "$(python3 -c 'import json,sys; print(json.dumps({"field":"enc","reason":sys.argv[1],"kernel":"mihomo"}, ensure_ascii=False))' "$em")" 3
+    fi
+    enc_method="$(printf '%s\n' "$em" | awk -F'\t' '$1=="METHOD"{print $2}')"
+    enc_dec="$(printf '%s\n' "$em" | awk -F'\t' '$1=="DEC"{sub(/^DEC\t/,""); print}')"
+    enc_enc="$(printf '%s\n' "$em" | awk -F'\t' '$1=="ENC"{sub(/^ENC\t/,""); print}')"
+    [[ -n "$enc_method" && -n "$enc_dec" && -n "$enc_enc" ]] || _json_fail UNSUPPORTED \
+      "内核 generate 命令的输出解析不出密钥对（decryption/encryption 至少一侧为空）" \
+      '{"field":"enc","reason":"parse_failed"}' 3
   fi
 
-  # 记录创建前的片段清单（纯内存，不用临时文件 —— 也就没有 trap RETURN 的坑）
-  local -a before after
-  mapfile -t before < <(_m_node_frags)
+  # 显式端口先自己判冲突：all.sh 的 next_port 在端口被占时**静默换端口**，
+  # 不拦的话会"成功"创建一个不在调用方指定端口上的节点。区间要逐端口查
+  # （少查一个就可能撞上已在听的端口，而内核会静默挪一格）。
+  if [[ -n "$port" ]]; then
+    local one
+    while read -r one; do
+      [[ -n "$one" ]] || continue
+      if _m_node_port_used "$one"; then
+        _json_fail CONFLICT "端口 $one 已被占用（监听中或已有片段声明）" \
+          "$(_m_node_errdata "$proto_gen" "$port" 0 "")" 4
+      fi
+    done < <(_m_node_port_members "$port")
+  fi
 
-  local env_range=""; [[ -n "$port" ]] && env_range="$port-$port"
+  # 记录创建前的片段清单 + 客户端产物清单（纯内存，不用临时文件 ——
+  # 也就没有 trap RETURN 的坑）。客户端产物用差集找，不猜文件名。
+  local -a before after before_out after_out
+  mapfile -t before < <(_m_node_frags)
+  mapfile -t before_out < <(cd "$ROOT/out" 2>/dev/null && ls -1 *.yaml 2>/dev/null)
+
+  # ALL_PORT_RANGE = 分配窗口（next_port 从这里起步）。all.sh 只认 `a-b` 形式
+  # （`^[0-9]+-[0-9]+$`），所以**单个端口也要写成 `N-N`** —— 写成裸 `N` 会让它
+  # 静默回落到默认区间 20000 起，节点就建到别的端口上了（RN 实测踩到：
+  # 要 20503，实际 20017，回读校验当场判 CONFLICT）。
+  # 区间时窗口就是区间本身，于是第一个分配到的端口 = 区间左端，
+  # m_apply_listen_range 才肯写。
+  local env_range=""
+  if [[ -n "$port" ]]; then
+    if _m_node_is_range "$port"; then env_range="$port"; else env_range="$port-$port"; fi
+  fi
+  # ALL_LISTEN_PORT 只在**区间**时设：单个端口走原来的整条路径（一行不改）。
+  local listen_range=""
+  if [[ -n "$port" ]] && _m_node_is_range "$port"; then listen_range="$port"; fi
   # --domain 的落点：Reality 系钉死 dest/SNI（--dest）；CDN 档位额外喂 CDN_DOMAIN。
   # 自签证书链路的 SNI 由 all.sh 自己生成，--domain 不参与（见报告"已知限制"）。
   local cdn_dom=""
-  case "$proto" in cdn-*|xhttp-cdn) cdn_dom="$domain" ;; esac
-  local -a args=(bash "$allsh" --only "$proto" --quick --self-sign)
+  case "$proto_gen" in cdn-*|xhttp-cdn) cdn_dom="$domain" ;; esac
+  local -a args=(bash "$allsh" --only "$proto_gen" --quick --self-sign)
   [[ -n "$domain" ]] && args+=(--dest "$domain")
 
   # all.sh 里有些生成器默认关着（要靠显式开关才开）。调用方点名要它时替它
@@ -1099,16 +1610,21 @@ cmd_server_node_create() {
     esac
   }
 
-  local gate; gate="$(_m_node_gate_env "$proto")"
+  local gate; gate="$(_m_node_gate_env "$proto_gen")"
   local -a genv=( SRV_ROOT="$ROOT" CONF_DIR="$CONFIGD_DIR" OUT_DIR="$ROOT/out"
                   ALL_PORT_RANGE="$env_range" ALL_CERT_MODE=self
                   NO_SHARE="${NO_SHARE:-1}" CDN_DOMAIN="$cdn_dom" )
   [[ -n "$gate" ]] && genv+=("$gate")
+  # 两个注入点（all.sh 里同名变量的说明是关键: 区间不碰 iptables、enc 的两半
+  # 必须成对）。**只在需要时出现**在 env 里 → 不设时 all.sh 的行为一字不变。
+  [[ -n "$listen_range" ]] && genv+=(ALL_LISTEN_PORT="$listen_range")
+  [[ -n "$enc_dec" ]] && genv+=(ALL_ENC_DECRYPTION="$enc_dec" ALL_ENC_ENCRYPTION="$enc_enc")
 
   local out rc
   out="$( cd "$ROOT" && env "${genv[@]}" timeout "$timeout" "${args[@]}" 2>&1 )"; rc=$?
 
   mapfile -t after < <(_m_node_frags)
+  mapfile -t after_out < <(cd "$ROOT/out" 2>/dev/null && ls -1 *.yaml 2>/dev/null)
 
   # 差集 = 本次新建的片段。两边都来自同一个 glob（已按文件名排序），
   # 用纯 bash 比对，不依赖 comm 的排序/本地化行为。
@@ -1133,6 +1649,10 @@ cmd_server_node_create() {
              | grep -v '^[[:space:]]*$' | tail -4 | tr '\n' ' ' | cut -c1-400)"
     if [[ $rc -eq 124 ]]; then
       code=TIMEOUT; exitc=6
+    elif printf '%s' "$out" | grep -qE '端口区间.*未写入|decryption 未写入|encryption 未写入'; then
+      # kctl 注入点自己拒绝写入（例如该档位的 port 是 "a,b" 逗号列表，
+      # 放不下区间）。这是**参数/档位不匹配**，不是内部错。
+      code=INVALID_ARGUMENT; exitc=2
     elif printf '%s' "$out" | grep -qE '跳过.*(不支持|证书|无密钥|Reality|内核)'; then
       code=UNSUPPORTED; exitc=3
     elif printf '%s' "$out" | grep -qE '端口.*(占用|被占|in use)|address already in use'; then
@@ -1143,65 +1663,317 @@ cmd_server_node_create() {
     local why="all.sh 退出码 $rc"
     [[ $rc -eq 0 ]] && why="all.sh 退出码 0 但没产出片段（该协议在本机被跳过，常见于缺真证书/内核不支持/未启用开关）"
     _json_fail "$code" "创建失败：$why ${tail3:+| $tail3}" \
-      "$(_m_node_errdata "$proto" "$port" "$rc" "")" "$exitc"
+      "$(_m_node_errdata "$proto_gen" "$port" "$rc" "")" "$exitc"
   fi
 
   local frag="$CONFIGD_DIR/$created"
   [[ -f "$frag" ]] || _json_fail INTERNAL "片段 $created 未落盘" \
-    "$(_m_node_errdata "$proto" "$port" "$rc" "$created")" 1
+    "$(_m_node_errdata "$proto_gen" "$port" "$rc" "$created")" 1
 
-  # 真实端口从片段里回填（--quick 自动分配时这是唯一真源）。端口可能是
-  # "数字" 或 "起-止"（Mieru 区间），统一交给 python 解析。
-  local payload
-  payload="$(python3 - "$frag" "$created" "$proto" <<'PY'
-import json, re, sys
-frag, created, proto = sys.argv[1:4]
-port = None
-try:
-    with open(frag, encoding="utf-8", errors="replace") as fh:
+  # 本次新建的客户端产物（out/*.yaml 差集）。不猜文件名 —— 生成器的命名规则
+  # 是 <管理协议>_<档位>_client-NN.yaml，管理器里再抄一遍就是等着漂移。
+  local -a newouts=()
+  local o so
+  for o in ${after_out[@]+"${after_out[@]}"}; do
+    so=0
+    for b in ${before_out[@]+"${before_out[@]}"}; do
+      [[ "$o" == "$b" ]] && { so=1; break; }
+    done
+    [[ $so -eq 0 ]] && newouts+=("$ROOT/out/$o")
+  done
+
+  # ------------------------------------------------------------------
+  # 回读落盘 YAML 复核（契约 §2.4 —— 本项最容易被踩的一条）
+  #
+  # mihomo 对**未知键静默忽略**，`mihomo -t` 照样通过。所以"写成功"不算证据:
+  #   ① 片段里必须真有 decryption:；port 区间必须是**字符串** "a-b"
+  #   ② 客户端产物里必须真有 encryption:（与 ① 成对）
+  #   ③ merge 的产物 conf/config.yaml 里该 listener 也必须是同一组值
+  # 任何一条对不上 → INTERNAL(1) 并说清是哪一条，绝不报成功。
+  # 回执里不回密钥原文（decryption 是服务端私钥材料）：只回 *_present 布尔。
+  # ------------------------------------------------------------------
+  local vf; vf="$(mktemp)"
+  printf '%s\n' ${newouts[@]+"${newouts[@]}"} > "$vf"
+
+  local usedf; usedf="$(mktemp)"
+  # used_defaults 的判据与本函数实际替用户做的决定同源，不另立默认值表：
+  #   port   没给 → all.sh 从空闲端口里挑
+  #   enc    没给（且协议是 vless 才有这个字段）
+  #   domain 没给 → SNI 由 all.sh 自签链路自己生成
+  {
+    [[ -z "$port" ]] && printf 'port\n'
+    [[ "$ltype" == "vless" && $enc_set -eq 0 ]] && printf 'enc\n'
+    [[ -z "$domain" ]] && printf 'domain\n'
+  } > "$usedf"
+
+  local overf; overf="$(mktemp)"
+  printf '%s\n' ${overridden[@]+"${overridden[@]}"} > "$overf"
+
+  local verify_out vrc=0
+  verify_out="$(python3 - "$frag" "$created" "$proto_gen" "$ltype" \
+                       "${port:-}" "$listen_range" "${enc_want}" "$enc_method" \
+                       "$enc_dec" "$enc_enc" "$SRV_CONF_DIR/config.yaml" \
+                       "$vf" "$usedf" "$overf" "${proto_alias:-}" \
+                       "${p_enc:-}" <<'PY'
+import json, sys
+
+(frag, created, proto_gen, ltype, req_port, listen_range, enc_want, enc_method,
+ dec_expected, enc_expected, merged_path, client_list, usedf, overf,
+ proto_alias, p_enc) = sys.argv[1:17]
+
+enc_want = enc_want == "1"
+
+
+def read_lines(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [l.rstrip("\n") for l in fh if l.strip()]
+    except OSError:
+        return []
+
+
+def scalar(raw):
+    """YAML 标量 → python：去掉包裹引号；纯数字转 int。"""
+    s = str(raw).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1]
+    if s.isdigit():
+        return int(s)
+    return s
+
+
+def load_yaml(path):
+    """能读 YAML 就用 YAML（结构可靠）；读不了返回 None 交回退路径。"""
+    try:
+        import yaml  # noqa: F401
+    except Exception:                                        # noqa: BLE001
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return yaml.safe_load(fh)
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def listener_from_fragment(path):
+    """从片段里取第一个 listener 的 (name, port, decryption)。
+
+    优先用 YAML 解析；PyYAML 缺失/解析失败时退回逐行提取（port / decryption
+    都是单行标量，正则不会误伤）。**两条路径读的都是落盘文件本身**。
+    """
+    doc = load_yaml(path)
+    if isinstance(doc, dict):
+        ls = doc.get("listeners") or []
+        if ls and isinstance(ls, list) and isinstance(ls[0], dict):
+            one = ls[0]
+            return (one.get("name"), one.get("port"), one.get("decryption"))
+    import re
+    name = port = dec = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            m = re.match(r'^\s*port:\s*"?([0-9]+)', line)
+            if name is None:
+                m = re.match(r'^\s*-\s*name:\s*(\S+)\s*$', line)
+                if m:
+                    name = m.group(1)
+            if port is None:
+                m = re.match(r'^\s*port:\s*(.+?)\s*$', line)
+                if m:
+                    port = scalar(m.group(1))
+            if dec is None:
+                m = re.match(r'^\s*decryption:\s*(.+?)\s*$', line)
+                if m:
+                    dec = scalar(m.group(1))
+    return (name, port, dec)
+
+
+def proxies_from(path):
+    """客户端产物里的 proxies（name/port/encryption）。"""
+    doc = load_yaml(path)
+    if isinstance(doc, dict) and isinstance(doc.get("proxies"), list):
+        return [p for p in doc["proxies"] if isinstance(p, dict)]
+    import re
+    out, cur = [], None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = re.match(r'^\s*-\s*name:\s*(\S+)\s*$', line)
             if m:
-                port = int(m.group(1)); break
-except OSError:
-    pass
-print(json.dumps({
+                if cur:
+                    out.append(cur)
+                cur = {"name": scalar(m.group(1))}
+                continue
+            if cur is None:
+                continue
+            m = re.match(r'^\s*(port|encryption):\s*(.+?)\s*$', line)
+            if m:
+                cur[m.group(1)] = scalar(m.group(2))
+    if cur:
+        out.append(cur)
+    return out
+
+
+def merged_listener(name):
+    doc = load_yaml(merged_path)
+    if not isinstance(doc, dict):
+        return None
+    for one in doc.get("listeners") or []:
+        if isinstance(one, dict) and str(one.get("name")) == str(name):
+            return one
+    return None
+
+
+errors = []
+ver = {}
+
+# ---- ① 片段 ----
+try:
+    fname, fport, fdec = listener_from_fragment(frag)
+except OSError as e:
+    print(json.dumps({"ok": False, "why": "片段读不到: %s" % e}, ensure_ascii=False))
+    raise SystemExit(1)
+
+ver["fragment"] = {"name": fname, "port": fport,
+                   "decryption_present": bool(fdec)}
+
+# port：区间必须是**字符串** a-b（int 会掉进某种"好像也对"的错觉）
+port_mismatch = False
+if listen_range:
+    if not isinstance(fport, str) or fport != listen_range:
+        errors.append("片段里的 port 是 %r，不是字符串区间 %r —— 端口区间没落盘"
+                      "（内核不认识这个写法时会静默忽略）"
+                      % (fport, listen_range))
+elif req_port:
+    if str(fport) != str(req_port):
+        port_mismatch = True
+        errors.append("片段里的 port 是 %r，与请求的 %r 不一致"
+                      % (fport, req_port))
+
+# decryption：enc=true 时片段里必须真有这一行，且与内核生成的那半逐字相同
+if enc_want:
+    if not fdec:
+        errors.append("enc=true 但片段里没有 `decryption:` —— 会话加密没落盘"
+                      "（mihomo 对未知键是静默忽略的）")
+    elif str(fdec) != dec_expected:
+        errors.append("片段里的 decryption 与内核 generate 出来的那半不一致"
+                      "（长度 %d vs %d）" % (len(str(fdec)), len(dec_expected)))
+    else:
+        # 两半必须成对：客户端那半开头的 rtt 段与服务端必须对应（0rtt vs 600s
+        # 是官方给的一对；这里只校验前缀族，逐字相等是错的）
+        if not str(fdec).startswith("mlkem768x25519plus."):
+            errors.append("片段里的 decryption 不是 mlkem768x25519plus.* 形态")
+elif fdec:
+    errors.append("没要 enc，但片段里出现了 `decryption:`（不该写的东西写进去了）")
+
+# ---- ② 客户端产物 ----
+clients = read_lines(client_list)
+cl = []
+for path in clients:
+    try:
+        for p in proxies_from(path):
+            if ltype == "vless" and enc_want:
+                got = p.get("encryption")
+                cl.append({"config": path, "name": p.get("name"),
+                           "port": p.get("port"),
+                           "encryption_present": bool(got)})
+                if not got:
+                    errors.append("客户端产物 %s 里没有 `encryption:` —— 两半不成对"
+                                  % path)
+                elif str(got) != enc_expected:
+                    errors.append("客户端产物 %s 的 encryption 与内核 generate 出来的"
+                                  "那半不一致" % path)
+            else:
+                cl.append({"config": path, "name": p.get("name"),
+                           "port": p.get("port")})
+    except OSError as e:
+        errors.append("客户端产物读不到 %s: %s" % (path, e))
+if enc_want and not cl:
+    errors.append("没找到本次新建的客户端产物 —— 无法证明 encryption 成对落盘")
+ver["client"] = cl
+
+# ---- ③ merge 的产物 ----
+ml = merged_listener(fname) if fname else None
+if ml is None:
+    errors.append("conf/config.yaml 里找不到 listener %r（片段没合并进去？）" % (fname,))
+    ver["merged"] = {"found": False}
+else:
+    mport = ml.get("port")
+    mdec = ml.get("decryption")
+    ver["merged"] = {"found": True, "port": mport,
+                     "decryption_present": bool(mdec)}
+    if str(mport) != str(fport):
+        errors.append("合并后的 port 是 %r，片段里是 %r" % (mport, fport))
+    if enc_want and str(mdec or "") != dec_expected:
+        errors.append("合并后的 decryption 与片段/内核产物不一致")
+
+ver["errors"] = errors
+ver["ok"] = not errors
+# 唯一的"该报冲突而不是内部错"的情形: 调用方点名要某个单端口, 片段里却是
+# 另一个 —— 这正对应契约里的 CONFLICT(4)（内核挪了端口）。其余一律 INTERNAL(1)。
+conflict = bool(port_mismatch)
+ver["conflict"] = conflict
+
+eff = {"port": fport, "port_range": bool(isinstance(fport, str) and "-" in str(fport))}
+if ltype == "vless":
+    eff["enc"] = bool(enc_want)
+    if enc_want:
+        eff["enc_method"] = enc_method
+        eff["decryption_present"] = bool(fdec)
+        eff["encryption_present"] = bool(cl) and all(c.get("encryption_present") for c in cl)
+
+data = {
     "kernel": "mihomo",
     "node": created[:-5] if created.endswith(".yaml") else created,
-    "protocol": proto,
-    "port": port,
+    "protocol": proto_gen,
+    "protocol_family": ltype or None,
+    "port": fport,
     "config": frag,
-}, ensure_ascii=False))
+    "used_defaults": read_lines(usedf),
+    "effective": eff,
+    "verified": ver,
+}
+if proto_alias:
+    data["proto_alias"] = proto_alias
+over = read_lines(overf)
+if over:
+    data["overridden_by_flags"] = over
+if cl:
+    data["client_config"] = cl[0]["config"]
+print(json.dumps(data, ensure_ascii=False))
+raise SystemExit(0 if not errors else 1)
 PY
-)"
-  local real_port
-  real_port="$(printf '%s' "$payload" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("port"))' 2>/dev/null)"
-  if [[ -z "$real_port" || "$real_port" == "None" ]]; then
-    _json_fail INTERNAL "片段 $created 里读不到 port，无法回填真实端口" \
-      "$(_m_node_errdata "$proto" "$port" "$rc" "$created")" 1
-  fi
-  if [[ -n "$port" && "$real_port" != "$port" ]]; then
-    # 契约要求 --port 精确命中；没命中就如实报冲突（节点已按 real_port 建出，
-    # data 里带回去，调用方可以 remove 掉）。
-    _json_fail CONFLICT "端口 $port 未能占用，all.sh 实际分配到 $real_port（节点 $created 已按 $real_port 创建）" \
-      "$(printf '{"protocol":"%s","requested_port":%s,"actual_port":%s,"node":"%s"}' \
-          "$proto" "$port" "$real_port" "${created%.yaml}")" 4
+)"; vrc=$?
+  rm -f "$vf" "$usedf" "$overf"
+
+  if [[ $vrc -ne 0 ]]; then
+    # 回读失败：节点片段/客户端产物都留在盘上（删不删是调用方的决定，
+    # 但**必须**说清楚是哪一条没验上），并且绝不报成功。
+    local vmsg vconf vcode=INTERNAL vexit=1
+    vmsg="$(printf '%s' "$verify_out" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print("回读校验输出无法解析"); raise SystemExit
+print("；".join(d.get("verified",{}).get("errors") or []))' 2>/dev/null)"
+    vconf="$(printf '%s' "$verify_out" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print("false"); raise SystemExit
+print("true" if (d.get("verified") or {}).get("conflict") else "false")' 2>/dev/null)"
+    if [[ "$vconf" == "true" ]]; then vcode=CONFLICT; vexit=4; fi
+    _json_fail "$vcode" "节点已写入但回读校验未通过：${vmsg:-未知原因}" \
+      "${verify_out:-null}" "$vexit"
   fi
 
-  # 起来了没有：片段落盘 ≠ 生效。用 merge 的产物 conf/config.yaml 复核一遍
-  # （all.sh 末尾的 m_sync_reload 负责合并+严格校验+重载；它失败会回滚并退出 1）。
+  # 起来了没有：片段经 merge + validate + `mihomo -t` 才是"真生效"。
+  # （all.sh 末尾的 m_sync_reload 负责合并+严格校验+重载；失败会回滚并退出 1。）
   local chk
   chk="$(_m_node_sync_check)"
   local missing
   missing="$(printf '%s' "$chk" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d.get("missing") or []))' 2>/dev/null)"
   if [[ "${missing:-0}" != "0" ]]; then
     _json_fail INTERNAL "节点片段已写入但未合并进 conf/config.yaml（m_sync_reload 未生效）" \
-      "$(printf '{"node":"%s","port":%s,"missing":%s}' "${created%.yaml}" "$real_port" \
+      "$(printf '{"node":"%s","port":%s,"missing":%s}' "${created%.yaml}" "$port" \
           "$(printf '%s' "$chk" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("missing") or [], ensure_ascii=False))' 2>/dev/null || printf '[]')"
         )" 1
   fi
 
-  emit "$payload" "created"
+  emit "$verify_out" "created"
 }
 
 cmd_server_node_remove() {
@@ -2589,8 +3361,9 @@ PY
 # ------------------------------------------------------------------ server upgrade
 # 契约：handoff/design-2026-12-09/UPGRADE-CONTRACT.md
 #
-# 用户原话：「更新内核导致无法运行 → 自动回退 → 明确告诉我是更新导致的 →
-# 有日志 → Web 能看到」。所以这条命令的价值不在"换个二进制"，而在
+# 提这条需求时被点名的四件事: 更新内核导致无法运行 → 自动回退 → 明确告诉
+# 用户是更新导致的 → 有日志 → Web 能看到。所以这条命令的价值不在
+# "换个二进制"，而在
 # **换完之后敢说一句真话**：
 #   1. 先备份三件套（mihomo 二进制 + conf/（含 config.d、证书）+ systemd 单元），
 #      备份不成立就一步都不动（fail-closed）—— 没有回滚点的升级是赌博；
@@ -3340,11 +4113,12 @@ case "$CMD" in
              nsub="${1:-}"; shift || true
              case "$nsub" in
                create) cmd_server_node_create "$@" ;;
+               schema) cmd_server_node_schema "$@" ;;
                remove) cmd_server_node_remove "$@" ;;
                export) cmd_server_node_export "$@" ;;
                set-endpoint) cmd_server_node_set_endpoint "$@" ;;
-               "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令（create|remove|export）" "null" 2 ;;
-               *)      _json_fail UNSUPPORTED "server node $nsub 未实现（可用: create|remove|export）" "null" 3 ;;
+               "")     _json_fail INVALID_ARGUMENT "缺少 node 子命令（create|schema|remove|export）" "null" 2 ;;
+               *)      _json_fail UNSUPPORTED "server node $nsub 未实现（可用: create|schema|remove|export|set-endpoint）" "null" 3 ;;
              esac ;;
       "")    _json_fail INVALID_ARGUMENT "缺少 server 子命令" "null" 2 ;;
       *)     _json_fail UNSUPPORTED "server $sub 未实现" "null" 3 ;;

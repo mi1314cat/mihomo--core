@@ -1648,19 +1648,45 @@ fi
 # 通常 1~2 次就收敛, 比逐个类型试 20 多次便宜得多。
 #
 # 结果缓存到文件: 探测要起内核, 不该每批都做。
-_M_PROBE_SNIPPET_vless='    {name: p, type: vless, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000}'
-_M_PROBE_SNIPPET_trojan='    {name: p, type: trojan, server: 127.0.0.1, port: 1, password: p}'
-_M_PROBE_SNIPPET_vmess='    {name: p, type: vmess, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000, cipher: auto}'
-_M_PROBE_SNIPPET_hysteria2='    {name: p, type: hysteria2, server: 127.0.0.1, port: 1, password: p}'
-_M_PROBE_SNIPPET_tuic='    {name: p, type: tuic, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000, password: p}'
-_M_PROBE_SNIPPET_anytls='    {name: p, type: anytls, server: 127.0.0.1, port: 1, password: p}'
-_M_PROBE_SNIPPET_ss='    {name: p, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: p}'
-_M_PROBE_SNIPPET_snell='    {name: p, type: snell, server: 127.0.0.1, port: 1, psk: p, version: "3"}'
+#
+# ★★ 2026-12-12 修（R2-2 补做 B）: 这份探测原来**从头就是坏的**, 而且坏得
+#    很安静 —— 三个坑叠在一起, 任何一个都足以让"内核认不认这个 type"永远
+#    得出错误答案:
+#
+#    ① **缺序列标记**：snippet 是流式映射 `{name: p, ...}`，拼进 `proxies:`
+#       时前面没有 `- `，整份配置里 proxies 是个 **map** 而不是 **list**，
+#       内核报的是
+#         yaml: unmarshal errors: line 2: cannot unmarshal !!map into []map[string]interface {}
+#       而不是 `unsupport proxy type: X` → 解析抓不到 bad → 循环立刻 break →
+#       `missing` 为空 → **"所有类型都支持"**（假阴性：老内核也被判成全支持）。
+#    ② **名字全叫 p**：即便补上 `- `，10 条 proxy 同名，内核报
+#         proxy p is the duplicate name
+#       同样不是 `unsupport proxy type`，结果还是"全支持"。
+#    ③ vmess 缺 alterId：这个字段没有 omitempty，缺了内核报
+#         has unset fields: alterId
+#       还是认不出。
+#
+#    真实表现（RN 实测）：缓存里 hysteria2 被判"不支持"，直接把 hy2 建节点
+#    挡在门外（`gen()` 的前置检查），而 v1.19.34 其实完全支持 hy2。
+#
+#    所以现在的约定是：**每个 snippet 都必须自带 `  - ` 序列标记 + 唯一 name**，
+#    且拼出来的整份配置必须能被 `mihomo -t` 通过（`tests/test_kernel_probe.sh`
+#    用真内核/桩内核双双断言）。改 snippet 时先跑那个测试。
+_M_PROBE_PROXY_TYPES=(vless trojan vmess hysteria2 tuic anytls ss snell mieru sudoku)
+_M_PROBE_SNIPPET_vless='  - {name: probe-vless, type: vless, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000}'
+_M_PROBE_SNIPPET_trojan='  - {name: probe-trojan, type: trojan, server: 127.0.0.1, port: 1, password: p}'
+# alterId 没有 omitempty: 缺了会报 "has unset fields: alterId"（不是类型不支持）。
+_M_PROBE_SNIPPET_vmess='  - {name: probe-vmess, type: vmess, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000, alterId: 0, cipher: auto}'
+_M_PROBE_SNIPPET_hysteria2='  - {name: probe-hysteria2, type: hysteria2, server: 127.0.0.1, port: 1, password: p}'
+_M_PROBE_SNIPPET_tuic='  - {name: probe-tuic, type: tuic, server: 127.0.0.1, port: 1, uuid: 00000000-0000-0000-0000-000000000000, password: p}'
+_M_PROBE_SNIPPET_anytls='  - {name: probe-anytls, type: anytls, server: 127.0.0.1, port: 1, password: p}'
+_M_PROBE_SNIPPET_ss='  - {name: probe-ss, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: p}'
+_M_PROBE_SNIPPET_snell='  - {name: probe-snell, type: snell, server: 127.0.0.1, port: 1, psk: p, version: "3"}'
 # mieru 的 transport 是必填 —— 少了它内核报的是 "has unset fields: transport",
 # 不是 "unsupport proxy type", 探测逻辑认不出来, 会误判成支持。
-_M_PROBE_SNIPPET_mieru='    {name: p, type: mieru, server: 127.0.0.1, port: 1, transport: TCP, username: u, password: p}'
+_M_PROBE_SNIPPET_mieru='  - {name: probe-mieru, type: mieru, server: 127.0.0.1, port: 1, transport: TCP, username: u, password: p}'
 # sudoku 的 key 必填；没有它报的是 "key is required" 同样认不出类型不支持。
-_M_PROBE_SNIPPET_sudoku='    {name: p, type: sudoku, server: 127.0.0.1, port: 1, key: probe-key}'
+_M_PROBE_SNIPPET_sudoku='  - {name: probe-sudoku, type: sudoku, server: 127.0.0.1, port: 1, key: probe-key}'
 
 # 探测用哪份内核: 显式指定的 MIHOMO_BIN 最权威 (all.sh 里它一定有值),
 # 其次 SRV_ROOT, 都没有才用默认安装目录。
@@ -1687,18 +1713,19 @@ m_kernel_unsupported_types() {
     local cf="$root/.kernel-unsupported"
     [[ -x "$bin" ]] || return 0
     # 换内核版本后缓存要失效, 所以把版本一起记进去
-    local ver; ver=$("$bin" -v 2>/dev/null | head -1 | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+')
+    # awk 而不是 `| head -1`：all.sh 带 pipefail，早退读取器会让 $bin 吃 SIGPIPE
+    local ver; ver=$("$bin" -v 2>/dev/null | awk 'NR==1' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+')
     if [[ -f "$cf" ]]; then
         local cv; cv=$(head -1 "$cf" 2>/dev/null)
         [[ "$cv" == "ver=$ver" ]] && { tail -n +2 "$cf" 2>/dev/null; return 0; }
     fi
 
-    local -a want=(vless trojan vmess hysteria2 tuic anytls ss snell mieru sudoku)
-    local t body out bad i
+    local -a want=("${_M_PROBE_PROXY_TYPES[@]}")
+    local t body out bad i probe_ok=0
     local tmp; tmp=$(mktemp -d 2>/dev/null) || return 0
     trap 'rm -rf "$tmp"' RETURN
 
-    for (( i = 0; i < 10; i++ )); do
+    for (( i = 0; i < 12; i++ )); do
         body=""
         for t in "${want[@]}"; do
             local snip_var="_M_PROBE_SNIPPET_$t"
@@ -1706,15 +1733,33 @@ m_kernel_unsupported_types() {
         done
         printf 'proxies:\n%s' "$body" > "$tmp/config.yaml"
         out=$("$bin" -t -d "$tmp" 2>&1)
-        bad=$(printf '%s' "$out" | grep -oE 'unsupport(ed)? proxy type: [a-z0-9]+' | head -1 | awk '{print $NF}')
+        probe_ok=$?
+        # 只认内核自己报的那个类型名。用 awk 而不是 `| head -1`：
+        # 本函数被 all.sh（`set -uo pipefail`）调用，早退读取器会让上游吃
+        # SIGPIPE、把整条管道变成失败（仓库里 tools/check_pipe_early.sh 管这个）。
+        bad=$(printf '%s\n' "$out" | grep -oE 'unsupport(ed)? proxy type: [a-z0-9]+' \
+              | awk 'NR==1{print $NF}')
         [[ -n "$bad" ]] || break
         local keep=() k
         for k in "${want[@]}"; do [[ "$k" == "$bad" ]] || keep+=("$k"); done
         want=("${keep[@]}")
     done
 
+    # 探测**自己**没跑通（既没通过 -t，也没吐出可识别的类型名）时，结果不可信。
+    # 旧实现在这里默不作声地当成"全都支持"（就是 §① 那个坑的落点）。现在
+    # 至少要说出来、并且**不写缓存** —— 下次调用会重新探测，而不是拿一条
+    # 假结论一直用下去。仍然返回 0 且不回任何类型：宁可"不拦"，也不假报
+    # "这个协议不支持"把正常建节点挡住。
+    if (( probe_ok != 0 )) && [[ -z "$bad" ]]; then
+        local tail1
+        tail1=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | awk 'END{print}' | cut -c1-160)
+        print_warn "内核能力探测没跑通（$bin -t 失败，且没有 unsupport proxy type 行）：$tail1" >&2
+        print_warn "本次不写 $cf，下次调用会重新探测；探测配置见 $tmp/config.yaml" >&2
+        return 0
+    fi
+
     local -a missing=()
-    for t in vless trojan vmess hysteria2 tuic anytls ss snell mieru sudoku; do
+    for t in "${_M_PROBE_PROXY_TYPES[@]}"; do
         printf '%s\n' "${want[@]}" | grep -qxF "$t" || missing+=("$t")
     done
     { printf 'ver=%s\n' "$ver"; (( ${#missing[@]} )) && printf '%s\n' "${missing[@]}"; } > "$cf" 2>/dev/null
@@ -1731,7 +1776,13 @@ m_kernel_unsupported_types() {
 m_kernel_supports() {
     local t="$1"
     local root="${2:-$(_m_kernel_root)}"
-    ! m_kernel_unsupported_types "$root" | grep -qxF "$t"
+    # ★ 先把探测结果**读完**再判，写成 `m_kernel_unsupported_types | grep -qxF "$t"`
+    #   在 pipefail 下是错的：grep -q 命中第一行就退出，探测端的 printf 还在写
+    #   就吃 SIGPIPE(141) → pipefail 把整条管道判成失败 → 前面的 `!` 一翻，
+    #   **"不支持" 变成 "支持"**（仓库 tools/check_pipe_early.sh 文档里记的就是
+    #   这类翻转）。这里用变量 + here-string，没有管道。
+    local unsup; unsup="$(m_kernel_unsupported_types "$root")"
+    ! grep -qxF -- "$t" <<<"$unsup"
 }
 
 # 内核版本下限判断 (>=)。用于只在某个版本之后才存在的字段/协议版本,
