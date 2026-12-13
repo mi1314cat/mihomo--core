@@ -64,23 +64,29 @@ printf '\n\033[36m── A. kctl 参数层（--params / schema / 端口区间）
 run_kctl 0 "schema vless 可用" server node schema --proto vless --json
 jq_py 'd["data"]["fields"][0]["name"] == "port" and d["data"]["fields"][0]["type"] == "port" and d["data"]["fields"][0].get("range") is True' \
       "vless: port 字段是 port 类型且带 range:true（PCC 据此放开 a-b）"
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "enc"]' \
-      "vless: 字段表 = [port, enc]（顺序即渲染顺序）"
+# R5-M: vless 档位 = vless-ws（TLS+WS）：字段表 = port/enc/fp/self_sign。
+# dest 不在里面 —— vless-ws 没有 reality 段（谁把 dest 塞进来，下一段 C 的
+# 生成器交叉核对会当场抓出来）。
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "enc", "fp", "self_sign"]' \
+      "vless: 字段表 = [port, enc, fp, self_sign]（顺序即渲染顺序）"
+jq_py 'd["data"]["field_keys"] == ["port", "enc", "fp", "self_sign"] and d["data"]["meta"]["field_keys"] == d["data"]["field_keys"]' \
+      "vless: field_keys 与 fields 同序，且 meta 里有同一份（PCC 只透传 meta）"
 jq_py 'd["data"]["fields"][1]["type"] == "bool" and d["data"]["fields"][1]["default"] is False and d["data"]["fields"][1].get("advanced") is True' \
       "vless: enc 是 bool / 默认 false / advanced"
-jq_py 'd["data"]["protocols"] == ["vless", "hysteria2", "tuic"]' \
-      "schema.protocols 只列已接通的三个"
+jq_py 'd["data"]["protocols"] == ["vless", "reality", "hysteria2", "tuic"]' \
+      "schema.protocols 只列已接通的四个（R5-M 加入 reality）"
 
 run_kctl 0 "schema hysteria2 可用" server node schema --proto hysteria2 --json
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port"]' "hysteria2: 只有 port"
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "self_sign"]' \
+      "hysteria2: port + self_sign（有证书，但没有 fp/dest）"
 run_kctl 0 "schema tuic 可用" server node schema --proto tuic --json
-jq_py 'd["data"]["listener_type"] == "tuic" and [f["name"] for f in d["data"]["fields"]] == ["port"]' \
-      "tuic: listener 类型映射正确"
+jq_py 'd["data"]["listener_type"] == "tuic" and [f["name"] for f in d["data"]["fields"]] == ["port", "self_sign"]' \
+      "tuic: listener 类型映射正确（port + self_sign）"
 
 # 档位名也能解析（reality 的 listener type 是 vless）
 run_kctl 0 "schema reality（档位名）可用" server node schema --proto reality --json
-jq_py 'd["data"]["proto"] == "vless" and d["data"]["listener_type"] == "vless" and [f["name"] for f in d["data"]["fields"]] == ["port", "enc"]' \
-      "reality → vless 字段表（管理协议叫 reality 但 listener 是 vless）"
+jq_py 'd["data"]["proto"] == "reality" and d["data"]["listener_type"] == "vless" and d["data"]["field_keys"] == ["port", "enc", "dest", "fp"]' \
+      "reality: listener 是 vless，字段表 = [port, enc, dest, fp]（有 dest、无 self_sign）"
 
 # ---- gen / proto_alias：schema 必须自己讲清"协议名 → 实际档位" ----------
 # 背景：PCC 照 schema 画表单。用户看到 `vless`，实际建出来是 `vless-ws`（TLS+WS）
@@ -120,7 +126,7 @@ PY
 check_gen vless     vless-ws    true  "vless: gen=vless-ws / proto_alias=true / gen 在 ALL_GEN_IDS 里 / meta 同值"
 check_gen hysteria2 hysteria2   true  "hysteria2: gen=hysteria2（协议名与档位名同名）/ proto_alias=true"
 check_gen tuic      tuicv5      true  "tuic: gen=tuicv5 / proto_alias=true"
-check_gen reality   reality     false "reality（档位名）: gen=reality / proto_alias=false（没有映射）"
+check_gen reality   reality     true  "reality: gen=reality / proto_alias=true（R5-M 起它也是协议名）"
 check_gen vless-ws  vless-ws    false "vless-ws（档位名）: gen=vless-ws / proto_alias=false"
 check_gen tuicv5    tuicv5      false "tuicv5（档位名）: gen=tuicv5 / proto_alias=false"
 
@@ -132,7 +138,8 @@ else
 fi
 
 run_kctl 3 "schema anytls → UNSUPPORTED(3)" server node schema --proto anytls --json
-jq_py 'd["code"] == "UNSUPPORTED" and d["data"]["protocols"] == ["vless", "hysteria2", "tuic"]' \
+run_kctl 3 "schema snell → UNSUPPORTED(3)" server node schema --proto snell --json
+jq_py 'd["code"] == "UNSUPPORTED" and d["data"]["protocols"] == ["vless", "reality", "hysteria2", "tuic"]' \
       "未接通协议: UNSUPPORTED + 只列已接通的清单"
 
 run_kctl 2 "schema 缺 --proto → INVALID_ARGUMENT(2)" server node schema --json
@@ -325,6 +332,512 @@ then
     ok "含双引号的值仍是合法 YAML（转义正确）"
 else
     bad "值转义后 YAML 不合法"
+fi
+
+printf '\n\033[36m── C. 新字段 × 生成器交叉核对（dest / fp / self_sign）──\033[0m\n'
+
+# 判据全部**现算**：all.sh 的 gen 表（reality/tls 两列）+ 生成器函数体 +
+# kctl 的 schema 输出。三方任何一方漂了这里就红 —— 这是"schema 说有、生成器
+# 其实不写"（= 字段是装饰）的唯一机械防线。R5-M 加的每个字段都过这一关。
+CROSS_OUT="$TMP/cross.txt"
+if python3 - "$REPO" >"$CROSS_OUT" 2>&1 <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+
+repo = sys.argv[1]
+allsh = os.path.join(repo, "src/conf/all.sh")
+kctl = os.path.join(repo, "kctl.sh")
+src = open(allsh, encoding="utf-8").read()
+
+# gen 表：gen <id> "<标签>" <需要reality> <需要tls> <管理协议> <生成函数> ...
+gens = {}
+for line in src.splitlines():
+    m = re.match(r'^\s*gen\s+(\S+)\s+"[^"]*"\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)', line)
+    if m:
+        gens[m.group(1)] = {"reality": m.group(2) == "1",
+                            "tls": int(m.group(3)),
+                            "mproto": m.group(4),
+                            "fn": m.group(5)}
+
+# 生成器函数体（按花括号配平截取）
+funcs = {}
+for m in re.finditer(r'^([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{', src, re.M):
+    name = m.group(1)
+    i, depth = m.end(), 1
+    while i < len(src) and depth:
+        if src[i] == '{':
+            depth += 1
+        elif src[i] == '}':
+            depth -= 1
+        i += 1
+    funcs[name] = src[m.start():i]
+
+bad, checked = [], 0
+for gid, g in sorted(gens.items()):
+    out = subprocess.run(["bash", kctl, "server", "node", "schema",
+                          "--proto", gid, "--json"],
+                         capture_output=True, text=True).stdout
+    try:
+        d = json.loads(out)
+    except Exception:                                        # noqa: BLE001
+        bad.append("%s: schema 输出不是 JSON" % gid)
+        continue
+    if not d.get("ok"):
+        continue                       # 未接通协议（fam 不在四个里）跳过
+    keys = (d.get("data") or {}).get("field_keys") or []
+    body = funcs.get(g["fn"], "")
+    checked += 1
+    if not body:
+        bad.append("%s: 找不到生成器函数 %s" % (gid, g["fn"]))
+        continue
+    # fp ⇔ 客户端产物里真有 client-fingerprint（双向）
+    if ("fp" in keys) != ("client-fingerprint" in body):
+        bad.append("%s: schema fp=%s，但生成器 %s %s client-fingerprint"
+                   % (gid, "fp" in keys, g["fn"],
+                      "写了" if "client-fingerprint" in body else "没写"))
+    # dest ⇔ 生成器真写 reality-config（双向）。
+    # 注意 reality-config 有两处落点：直接写在模板里，或走共享渲染器
+    # `_m_reality_block`（grpc/xhttp 两个 reality 档位就是后者）——
+    # 后者也必须真的含 reality-config，否则一样算没写。
+    direct = "reality-config" in body
+    via_helper = ("_m_reality_block" in body and
+                  "reality-config:" in funcs.get("_m_reality_block", "") and
+                  "dest:" in funcs.get("_m_reality_block", ""))
+    if ("dest" in keys) != (direct or via_helper):
+        bad.append("%s: schema dest=%s，但生成器 %s %s reality-config"
+                   % (gid, "dest" in keys, g["fn"],
+                      "写了" if (direct or via_helper) else "没写"))
+    # self_sign ⇔ gen 表 tls 列 == 1（tls==2 的 CDN 档位不认自签，必须不导出）
+    if ("self_sign" in keys) != (g["tls"] == 1):
+        bad.append("%s: self_sign=%s，但 gen 表 tls=%d"
+                   % (gid, "self_sign" in keys, g["tls"]))
+    if "self_sign" in keys and "certificate:" not in body:
+        bad.append("%s: 导出了 self_sign，但生成器不写 certificate:" % gid)
+    # 反向：gen 表 reality=1 的档位必须导出 dest
+    if g["reality"] and "dest" not in keys:
+        bad.append("%s: gen 表 reality=1，但 schema 没导出 dest" % gid)
+
+print("CHECKED\t%d" % checked)
+for b in bad:
+    print("BAD\t%s" % b)
+raise SystemExit(0 if not bad else 1)
+PY
+then
+    ok "生成器 × schema 交叉核对通过（$(awk -F'\t' '$1=="CHECKED"{print $2}' "$CROSS_OUT") 个档位）"
+else
+    bad "生成器 × schema 交叉核对失败（schema 字段与生成器落点不一致）" \
+        "$(grep '^BAD' "$CROSS_OUT" > "$TMP/bad.txt" 2>/dev/null; sed -n '1,6p' "$TMP/bad.txt" | sed 's/^BAD\t//' | tr '\n' '; ')"
+fi
+
+printf '\n\033[36m── D. R5-M 新字段（dest / fp / self_sign）参数面 ──\033[0m\n'
+
+# 未导出的键必须**真的**不被接受：tls / cert / key 都是"看起来该有、其实没有"的
+# 假字段（tls → --no-tls 是流程开关；cert/key → mihomo 自动挑证书，没有这两个旗标）。
+run_kctl 2 "tls 不是字段（拒绝）" server node create --proto vless --params '{"tls":false}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "tls"' \
+      "tls: 未导出 → 参数层也拒（不给假字段开口子）"
+run_kctl 2 "cert 不是字段（拒绝）" server node create --proto vless --params '{"cert":"/x/y.pem"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "cert"' \
+      "cert: 未导出 → 拒（mihomo 用 CERTS_DIR+find_cert 自动挑证书）"
+run_kctl 2 "key 不是字段（拒绝）" server node create --proto vless --params '{"key":"/x/y.key"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "key"' \
+      "key: 未导出 → 拒"
+
+# dest：只适用 REALITY 档位，且必须是域名
+run_kctl 2 "dest 在 vless（非 reality）上被拒" server node create --proto vless --params '{"dest":"example.com"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "dest"' \
+      "dest: vless-ws 没有 reality 段 → 拒（不静默忽略）"
+run_kctl 2 "dest 是 IP 被拒" server node create --proto reality --params '{"dest":"198.51.100.10"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "dest"' \
+      "dest: IPv4 字面量被拒"
+run_kctl 2 "dest 空串被拒" server node create --proto reality --params '{"dest":"  "}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "dest"' \
+      "dest: 空串被拒（要么给域名，要么整项不传）"
+run_kctl 2 "dest 在 hysteria2 上被拒" server node create --proto hysteria2 --params '{"dest":"example.com"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "dest"' \
+      "dest: hysteria2 不适用 → 拒"
+run_kctl 3 "dest 合法（reality）→ 参数层放行" \
+    server node create --proto reality --params '{"dest":"example.com","port":20510}' --json
+jq_py 'd["code"] == "UNSUPPORTED" and "config.d" in d["message"]' \
+      "dest: 合法域名在参数层被放行（停在未安装）"
+
+# fp：取值只认 all.sh 的 M_FP_VALUES
+run_kctl 2 "fp 非法取值被拒" server node create --proto vless --params '{"fp":"netscape"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "fp"' \
+      "fp: 不在 M_FP_VALUES 里 → 拒"
+run_kctl 2 "fp 在 hysteria2 上被拒" server node create --proto hysteria2 --params '{"fp":"chrome"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "fp"' \
+      "fp: hysteria2 客户端不写 client-fingerprint → 拒"
+run_kctl 3 "fp 合法（vless）→ 参数层放行" \
+    server node create --proto vless --params '{"fp":"firefox","port":20511}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "fp: 合法取值被放行"
+
+# fp 的 values / default 必须与 all.sh 现读值一致（不是手抄的第二份）
+FPFROM="$(sed -n 's/^M_FP_VALUES="\(.*\)"[[:space:]]*$/\1/p' "$ALLSH")"
+[[ -n "$FPFROM" ]] && ok "读到 all.sh 的 M_FP_VALUES（$FPFROM）" || bad "读不到 M_FP_VALUES"
+FPDEF="$(sed -n 's/^CLIENT_FP="${CLIENT_FP:-\([^}]*\)}"$/\1/p' "$ALLSH")"
+[[ -n "$FPDEF" ]] && ok "读到 all.sh 的 CLIENT_FP 默认值（$FPDEF）" || bad "读不到 CLIENT_FP 默认值"
+run_kctl 0 "schema vless（fp 断言）" server node schema --proto vless --json
+jq_py "d['data']['fields'][2]['name'] == 'fp' and d['data']['fields'][2]['values'] == '''$FPFROM'''.split()" \
+      "fp.values == all.sh 的 M_FP_VALUES（现读比对）"
+jq_py "d['data']['fields'][2]['default'] == '$FPDEF'" \
+      "fp.default == all.sh 的 CLIENT_FP 默认值（$FPDEF）"
+jq_py "d['data']['fields'][2]['type'] == 'enum'" "fp 是 enum 类型"
+
+# self_sign：bool，默认 true（= create 现在实际行为）
+run_kctl 2 "self_sign 类型错被拒" server node create --proto hysteria2 --params '{"self_sign":"maybe"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "self_sign"' \
+      "self_sign: 非布尔值被拒"
+run_kctl 3 "self_sign 合法（hysteria2）→ 放行" \
+    server node create --proto hysteria2 --params '{"self_sign":false,"port":20512}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "self_sign: false 在参数层被放行"
+run_kctl 0 "schema hysteria2（self_sign 断言）" server node schema --proto hysteria2 --json
+jq_py "d['data']['fields'][1]['name'] == 'self_sign' and d['data']['fields'][1]['type'] == 'bool' and d['data']['fields'][1]['default'] is True" \
+      "self_sign: bool / 默认 true（= 不传时 create 仍传 --self-sign，与改动前一致）"
+# 默认值必须与实现同源：create 未给 self_sign 时 self_sign_eff 必须是 1
+if grep -q 'local self_sign_set=0 self_sign_eff=1' "$KCTL"; then
+    ok "create 的 self_sign 默认值 = true（源码钉住）"
+else
+    bad "create 的 self_sign 默认值被改动，schema 的 default 可能已撒谎"
+fi
+# --self-sign 必须只在 self_sign_eff=1 时出现（不再是写死的一行）
+if grep -qF '[[ $self_sign_eff -eq 1 ]] && args+=(--self-sign)' "$KCTL"; then
+    ok "命令行上的 --self-sign 由 self_sign 决定（不再写死）"
+else
+    bad "--self-sign 仍是写死的（self_sign 字段会变成装饰）"
+fi
+
+# 档位的 reality/tls 真值必须如实导出（调用方据此解释"为什么没有某个字段"）
+run_kctl 0 "schema reality（require 断言）" server node schema --proto reality --json
+jq_py "d['data']['require'] == {'reality': True, 'tls': 0}" \
+      "reality: require = {reality: true, tls: 0}（无证书 → 无 self_sign）"
+run_kctl 0 "schema vless（require 断言）" server node schema --proto vless --json
+jq_py "d['data']['require'] == {'reality': False, 'tls': 1}" \
+      "vless: require = {reality: false, tls: 1}（有证书 → 有 self_sign）"
+run_kctl 0 "schema xhttp-cdn（tls=2）" server node schema --proto xhttp-cdn --json
+jq_py "d['data']['require']['tls'] == 2 and 'self_sign' not in d['data']['field_keys']" \
+      "xhttp-cdn: tls=2（CDN 只认真证书）→ 不导出 self_sign"
+
+# 未导出字段必须**如实列进 excluded**（不是悄悄没有）
+run_kctl 0 "schema reality（excluded 断言）" server node schema --proto reality --json
+jq_py "[e['name'] for e in d['data']['excluded']] == ['tls', 'cert', 'key', 'up', 'hop']" \
+      "excluded 里如实列了 tls / cert / key（附理由），顺序固定"
+jq_py "any(e['name'] == 'tls' and '--no-tls' in e['reason'] for e in d['data']['excluded'])" \
+      "excluded.tls 的理由点名 --no-tls（讲清为什么不是 listener 的 tls: false）"
+jq_py "any(e['name'] == 'cert' and 'find_cert' in e['reason'] for e in d['data']['excluded'])" \
+      "excluded.cert 的理由点名 find_cert（证书不是参数）"
+
+printf '\n\033[36m── E. 能力表 × schema 同源（字段表不许抄两份）──\033[0m\n'
+
+CAP_OUT="$TMP/cap.json"
+if bash "$KCTL" capabilities --json >"$CAP_OUT" 2>"$TMP/cap.err"; then
+    ok "capabilities 可读"
+else
+    bad "capabilities 跑不起来" "$(head -c 200 "$TMP/cap.err")"
+fi
+if python3 - "$KCTL" "$CAP_OUT" <<'PY'
+import json
+import subprocess
+import sys
+
+kctl, cap_path = sys.argv[1:3]
+cap = json.load(open(cap_path, encoding="utf-8"))["data"]["commands"]
+proto = cap["server.node.create.params"].get("protocols") or []
+bad = []
+if proto != ["vless", "reality", "hysteria2", "tuic"]:
+    bad.append("create.params.protocols=%r" % (proto,))
+if (cap["server.node.schema"].get("protocols") or []) != proto:
+    bad.append("schema.protocols 与 create.params.protocols 不一致")
+if (cap["server.node.create"].get("protocols") or []) != proto:
+    bad.append("create.protocols 与 create.params.protocols 不一致")
+fields = cap["server.node.create.params"].get("fields") or {}
+by_proto = cap["server.node.schema"].get("fields_by_proto") or {}
+if fields != by_proto:
+    bad.append("create.params.fields 与 schema.fields_by_proto 不一致")
+for p in proto:
+    out = subprocess.run(["bash", kctl, "server", "node", "schema",
+                          "--proto", p, "--json"],
+                         capture_output=True, text=True).stdout
+    d = json.loads(out)
+    keys = (d.get("data") or {}).get("field_keys") or []
+    if fields.get(p) != keys:
+        bad.append("%s: 能力表 %r != schema %r" % (p, fields.get(p), keys))
+    if len(keys) < 2:
+        bad.append("%s: 字段数 %d 太少" % (p, len(keys)))
+if len((cap["server.node.create.params"].get("excluded_fields") or [])) < 2:
+    bad.append("excluded_fields 没如实列出未导出字段")
+for b in bad:
+    print(b)
+raise SystemExit(0 if not bad else 1)
+PY
+then
+    ok "每个协议的字段表：capabilities == schema（四处同源）"
+else
+    bad "能力表与 schema 字段表漂了" "$(python3 - "$CAP_OUT" <<'PY2'
+import json, sys
+print(json.load(open(sys.argv[1], encoding="utf-8"))["data"]["commands"]
+      ["server.node.create.params"].get("fields"))
+PY2
+)"
+fi
+
+printf '\n\033[36m── F. all.sh 交互入口（R5-M 新增两问，不能只有 Web 能选）──\033[0m\n'
+
+# F1. fp 的终端入口：非交互（--quick / 非 TTY）必须**不问也不改** CLIENT_FP。
+#     这条比"能问"更重要 —— 批量和 kctl 都走非交互，多问一句就会卡死流水线。
+LIB_FP="$TMP/ask_fp.sh"
+{
+    echo 'set -uo pipefail'
+    echo 'M_FP_VALUES="'"$FPFROM"'"'
+    echo 'print_warn() { printf "%s\n" "$*" >&2; }'
+    # 颜色变量在 all.sh 里来自 src/lib，这里给空串（set -u 下必须已定义）
+    echo 'BOLD=""; CYAN=""; GREEN=""; YELLOW=""; DIM=""; RESET=""'
+    awk '/^valid_fp\(\) \{/,/^\}$/' "$ALLSH"
+    awk '/^ask_client_fp\(\) \{/,/^\}$/' "$ALLSH"
+} > "$LIB_FP"
+if grep -q 'ask_client_fp' "$LIB_FP" && grep -q 'valid_fp' "$LIB_FP"; then
+    ok "ask_client_fp / valid_fp 从 all.sh 抠出来了"
+else
+    bad "抠 ask_client_fp 失败（函数签名变了？）"
+fi
+OUT_FP="$(QUICK=1 CLIENT_FP=chrome bash -c 'source "$1"; ask_client_fp </dev/null; printf "FP=%s" "$CLIENT_FP"' _ "$LIB_FP" 2>/dev/null)"
+[[ "$OUT_FP" == "FP=chrome" ]] && ok "QUICK=1 时 fp 那一问不问、CLIENT_FP 不变" \
+    || bad "QUICK=1 时 fp 那一问动了 CLIENT_FP（实际: $OUT_FP）"
+OUT_FP2="$(QUICK=0 CLIENT_FP=safari bash -c 'source "$1"; ask_client_fp </dev/null; printf "FP=%s" "$CLIENT_FP"' _ "$LIB_FP" 2>/dev/null)"
+[[ "$OUT_FP2" == "FP=safari" ]] && ok "非 TTY 时 fp 那一问不问、CLIENT_FP 不变" \
+    || bad "非 TTY 时 fp 那一问动了 CLIENT_FP（实际: $OUT_FP2）"
+# 交互分支里**真的**把 CLIENT_FP 换成选中的值。
+# 只有真 TTY 才进那个分支，所以这里用 script(1) 造一个 pty 喂应答；没有 script(1)
+# 的机器上如实跳过（不假绿）。
+cat > "$TMP/fp_pick.sh" <<'PICK'
+source "$1"
+CLIENT_FP=chrome
+ask_client_fp
+printf 'FP=%s' "$CLIENT_FP"
+PICK
+if command -v script >/dev/null 2>&1; then
+    OUT_FP3="$(printf '2\n' | script -qec "bash $TMP/fp_pick.sh $LIB_FP" /dev/null 2>/dev/null \
+               | tr -d '\r' | grep -o 'FP=[a-z]*' | sed -n '1p')"
+    # M_FP_VALUES 的第 2 项（顺序即真源顺序）
+    WANT_FP_IDX2="$(printf '%s\n' $FPFROM | sed -n '2p')"
+    [[ "$OUT_FP3" == "FP=$WANT_FP_IDX2" ]] && ok "pty 下选编号 2 → CLIENT_FP=$WANT_FP_IDX2" \
+        || bad "pty 下选编号 2 的结果不对（期望 FP=$WANT_FP_IDX2，实际: $OUT_FP3）"
+else
+    printf '  \033[33m—\033[0m %s\n' "跳过：本机没有 script(1)，pty 下的指纹选择未测（已列进报告未测清单）"
+fi
+
+# F2. Reality dest 的终端入口：本批有没有 REALITY 档位（现读 gen 表）
+LIB_REL="$TMP/rel.sh"
+{ echo 'set -uo pipefail'; awk '/^_m_selected_reality_ids\(\) \{/,/^\}$/' "$ALLSH"; } > "$LIB_REL"
+if grep -q '_m_selected_reality_ids' "$LIB_REL"; then
+    ok "_m_selected_reality_ids 从 all.sh 抠出来了"
+else
+    bad "抠 _m_selected_reality_ids 失败"
+fi
+REL_ALL="$(ONLY= bash -c 'source "$1"; _m_selected_reality_ids "$2"' _ "$LIB_REL" "$ALLSH" 2>/dev/null)"
+[[ "$REL_ALL" == *reality* ]] && ok "ONLY 为空（全协议）→ 本批含 REALITY 档位（$REL_ALL）" \
+    || bad "全协议时没认出 REALITY 档位（实际: $REL_ALL）"
+REL_VLESS="$(ONLY=vless-ws bash -c 'source "$1"; _m_selected_reality_ids "$2"' _ "$LIB_REL" "$ALLSH" 2>/dev/null)"
+[[ -z "$REL_VLESS" ]] && ok "ONLY=vless-ws → 本批无 REALITY 档位（不问 dest）" \
+    || bad "ONLY=vless-ws 时居然有 REALITY 档位（实际: $REL_VLESS）"
+REL_ONE="$(ONLY=reality-grpc bash -c 'source "$1"; _m_selected_reality_ids "$2"' _ "$LIB_REL" "$ALLSH" 2>/dev/null)"
+[[ "$REL_ONE" == "reality-grpc" ]] && ok "ONLY=reality-grpc → 认出该档位" \
+    || bad "ONLY=reality-grpc 认错了（实际: $REL_ONE）"
+
+# F3. 交互入口的两个函数必须真的被主流程调用（否则就是死代码/摆设）
+if grep -q '^ask_reality_dest$' "$ALLSH"; then
+    ok "主流程里调了 ask_reality_dest（dest 终端入口已接线）"
+else
+    bad "ask_reality_dest 定义了但主流程没调（终端选不到 dest）"
+fi
+if grep -q '^ask_client_fp$' "$ALLSH"; then
+    ok "主流程里调了 ask_client_fp（fp 终端入口已接线）"
+else
+    bad "ask_client_fp 定义了但主流程没调（终端选不到 fp）"
+fi
+
+# F4. vless-ws 的客户端产物必须写 client-fingerprint（R5-M 之前它没写，
+#     于是 fp 对最常用的协议完全没有落点）
+awk '/^g_vless_ws_tls\(\) \{/,/^\}$/' "$ALLSH" > "$TMP/vlessws.txt"
+if grep -q 'client-fingerprint: \$CLIENT_FP' "$TMP/vlessws.txt"; then
+    ok "g_vless_ws_tls 的客户端产物写了 client-fingerprint（fp 对 vless 真的有落点）"
+else
+    bad "g_vless_ws_tls 仍不写 client-fingerprint（fp 对 vless 是装饰）"
+fi
+
+printf '\n\033[36m── G. 回读校验器单元测（新字段到底有没有落盘，靠它说话）──\033[0m\n'
+
+# create 里的回读校验是一段内嵌 python。这里把**同一段代码**抠出来，喂现造的
+# 落盘夹具（片段 / 客户端产物 / merged），正反两个方向都断言：
+#   * 写对了 → verified.ok = true
+#   * 写错了（fp 不符 / dest 不符 / 自签与请求相反）→ ok=false 且**指名**哪条
+# 这是"字段不是装饰"的最后一道机械证据，而且不需要安装、不碰服务。
+VER="$TMP/verifier.py"
+python3 - "$KCTL" "$VER" <<'PY'
+import sys
+kctl, out = sys.argv[1:3]
+src = open(kctl, encoding="utf-8").read()
+i = src.index('verify_out="$(python3 -')
+st = src.index("<<'PY'", i) + len("<<'PY'")
+en = src.index("\nPY\n", st)
+open(out, "w", encoding="utf-8").write(src[st:en])
+PY
+if [[ -s "$VER" ]]; then
+    ok "从 kctl.sh 抠出回读校验器（create 里内嵌的那段 python）"
+else
+    bad "抠不出回读校验器（kctl.sh 里的 heredoc 形状变了？）"
+fi
+
+V="$TMP/v"; mkdir -p "$V"
+HAVE_SSL=0
+if command -v openssl >/dev/null 2>&1; then
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$V/k.pem" -out "$V/self.pem" \
+        -days 1 -subj "/CN=example.com" >/dev/null 2>&1 \
+    && openssl req -x509 -newkey rsa:2048 -nodes -keyout "$V/ca.key" -out "$V/ca.pem" \
+        -days 1 -subj "/CN=Test CA" >/dev/null 2>&1 \
+    && openssl req -newkey rsa:2048 -nodes -keyout "$V/r.key" -out "$V/r.csr" \
+        -subj "/CN=example.com" >/dev/null 2>&1 \
+    && openssl x509 -req -in "$V/r.csr" -CA "$V/ca.pem" -CAkey "$V/ca.key" \
+        -CAcreateserial -out "$V/real.pem" -days 1 >/dev/null 2>&1 \
+    && HAVE_SSL=1
+fi
+(( HAVE_SSL )) && ok "生成两张测试证书（自签 + CA 签发）" \
+    || printf '  \033[33m—\033[0m %s\n' "跳过：本机没有 openssl，self_sign 的回读校验未测（已列进报告未测清单）"
+
+# 夹具：reality 片段 + 客户端产物 + merged
+mk_rel() {  # $1=dest  $2=fp（客户端里写的）
+    cat > "$V/frag.yaml" <<EOF
+listeners:
+  - name: MREL01
+    type: vless
+    listen: "0.0.0.0"
+    port: 20500
+    reality-config:
+      dest: $1:443
+      private-key: AAAA
+      short-id:
+        - 0123abcd
+      server-names:
+        - $1
+EOF
+    # uuid/password 是**诱饵**：回执里绝不能出现它们（verified.client 会被 PCC 看到）
+    cat > "$V/client.yaml" <<EOF
+proxies:
+  - name: MREL01
+    type: vless
+    server: 198.51.100.10
+    port: 20500
+    uuid: 00000000-0000-0000-0000-000000000000
+    password: decoy-secret
+    tls: true
+    sni: $1
+    client-fingerprint: $2
+EOF
+    cat > "$V/merged.yaml" <<EOF
+listeners:
+  - name: MREL01
+    type: vless
+    port: 20500
+    reality-config:
+      dest: $1:443
+      server-names:
+        - $1
+EOF
+    printf '%s\n' "$V/client.yaml" > "$V/clientlist.txt"
+    : > "$V/usedf.txt"; : > "$V/overf.txt"
+}
+vrun() {  # $1=frag $2=merged $3=clientlist $4=dest $5=fp $6=self_sign $7=field_keys
+    python3 "$VER" "$1" "MREL01.yaml" "reality" "vless" "" "" "0" "" "" "" \
+        "$2" "$3" "$V/usedf.txt" "$V/overf.txt" "" "" "$4" "$5" "$6" "$V" "$7" 2>&1
+}
+vok() {  # $1=期望 ok(true/false) $2=描述 $3=期望错误里出现的子串（可选）
+    local want="$1" desc="$2" needle="${3:-}" got
+    got="$(vrun "$V/frag.yaml" "$V/merged.yaml" "$V/clientlist.txt" \
+                 "${V_DEST:-example.com}" "${V_FP:-firefox}" "${V_SS:-0}" "${V_KEYS:-port enc dest fp}")"
+    if python3 - "$got" "$want" "$needle" <<'PY'
+import json, sys
+raw, want, needle = sys.argv[1:4]
+try:
+    d = json.loads(raw)
+except Exception:                                          # noqa: BLE001
+    print("校验器输出不是 JSON: %s" % raw[:200]); raise SystemExit(1)
+v = d.get("verified") or {}
+got = "true" if v.get("ok") else "false"
+errs = " | ".join(v.get("errors") or [])
+ok = (got == want) and (needle in errs if needle else True)
+if not ok:
+    print("ok=%s（期望 %s）errors=%s" % (got, want, errs))
+raise SystemExit(0 if ok else 1)
+PY
+    then ok "$desc"; else bad "$desc"; fi
+}
+
+mk_rel example.com firefox
+V_DEST=example.com V_FP=firefox vok true "dest+fp 都写对了 → 三处回读全过"
+V_DEST=example.com V_FP=chrome  vok false "fp 请求 chrome 但客户端是 firefox → 指名 client-fingerprint" "client-fingerprint"
+V_DEST=other.example.net V_FP=firefox vok false "dest 请求 other 但三处都是 example → 指名 reality-config.dest" "reality-config.dest"
+V_DEST=example.com V_FP=firefox V_KEYS="port enc" vok true "字段表里没有 dest/fp → 不做假检查（不误报）"
+
+mk_ss() {  # $1=证书 $2=客户端 skip-cert-verify
+    cat > "$V/frag.yaml" <<EOF
+listeners:
+  - name: MREL01
+    type: hysteria2
+    port: 20501
+    certificate: $1
+    private-key: $V/k.pem
+EOF
+    cat > "$V/client.yaml" <<EOF
+proxies:
+  - name: MREL01
+    type: hysteria2
+    server: 198.51.100.10
+    port: 20501
+    sni: example.com
+    skip-cert-verify: $2
+EOF
+    cat > "$V/merged.yaml" <<EOF
+listeners:
+  - name: MREL01
+    type: hysteria2
+    port: 20501
+    certificate: $1
+EOF
+    printf '%s\n' "$V/client.yaml" > "$V/clientlist.txt"
+}
+if (( HAVE_SSL )); then
+    V_KEYS="port self_sign"
+    mk_ss "$V/self.pem" true
+    V_DEST="" V_FP="" V_SS=1 vok true "自签证书 + 请求 self_sign=true → 过（openssl issuer==subject）"
+    V_DEST="" V_FP="" V_SS=0 vok false "自签证书 + 请求 self_sign=false → 拒并指名" "是自签"
+    mk_ss "$V/self.pem" false
+    V_DEST="" V_FP="" V_SS=1 vok false "自签但客户端 skip-cert-verify=false → 拒" "skip-cert-verify"
+    mk_ss "$V/real.pem" false
+    V_DEST="" V_FP="" V_SS=0 vok true "CA 签发证书 + 请求 self_sign=false → 过"
+    V_DEST="" V_FP="" V_SS=1 vok false "CA 签发证书 + 请求 self_sign=true → 拒（没偷偷自签）" "不是自签"
+fi
+
+# 回执里不许出现凭据（verified.client 是会被 PCC 看到的）
+mk_rel example.com firefox
+python3 "$VER" "$V/frag.yaml" "MREL01.yaml" "vless" "vless" "" "" "0" "" "" "" \
+    "$V/merged.yaml" "$V/clientlist.txt" "$V/usedf.txt" "$V/overf.txt" "" "" \
+    "example.com" "firefox" "0" "$V" "port enc dest fp" > "$V/out.json" 2>&1
+if python3 - "$V/out.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+blob = json.dumps(d, ensure_ascii=False).lower()
+bad = [w for w in ("uuid", "password", "private-key", "psk", "public-key")
+       if w in blob]
+print("命中敏感键: %s" % bad)
+raise SystemExit(0 if not bad else 1)
+PY
+then
+    ok "回执里不回显 uuid/password/private-key/public-key（凭据守卫）"
+else
+    bad "回执里出现了敏感字段（verified.client 只能带非敏感键）"
 fi
 
 printf '\n'

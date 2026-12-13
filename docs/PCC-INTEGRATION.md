@@ -239,6 +239,56 @@ PROBES = {
 > 只数 `proxies` → 服务端片段（用 `listeners:`）在 `server nodes` 里计数为 0。
 > 详见 `MAINTAINER.md` 已知坑 3。
 
+## 5.3 `server node schema` 的字段表（R5-M 起：5 个字段，按档位分开）
+
+`kctl.sh server node schema --proto <协议名|gen 档位> --json` 的 `data.fields`
+是面板画表单的**唯一真源**。字段**不按"协议名"写死**，而是按"档位"现算：
+判据来自 `src/conf/all.sh` 的 gen 表两列（`需要reality` / `需要tls`）与 listener
+类型，实现只有一处 —— `kctl.sh` 的 `_m_node_field_keys()`。schema、`create --params`
+的白名单、`tests/test_node_params.sh` 的 C 段交叉核对全部调它。
+
+| 字段 | 类型 | 默认（= create 不传时**实际**用的值） | 真源（可直接 grep 到） | 落盘位置（回读校验） |
+|---|---|---|---|---|
+| `port` | `port`（`range:true`） | 空 = 内核自挑 | 既有能力（R2-2） | 片段 `port:`（区间是字符串 `"a-b"`） |
+| `enc` | bool | `false` | `mihomo generate vless-mlkem768\|vless-x25519` | 片段 `decryption:` + 客户端 `encryption:` |
+| `dest` | text（域名） | 空 = 每次从域名池现取+实测 | `all.sh:88-89` 的 `--dest` → `ALL_REALITY_DEST`；`resolve_batch_dest()` | 片段 `reality-config.dest: <域名>:443` + `server-names`，客户端 `sni:` |
+| `fp` | enum | `chrome` | `all.sh:188` 的 `M_FP_VALUES`（**现读**，schema 的 `values` 就是它）+ `all.sh:64` 的 `CLIENT_FP="${CLIENT_FP:-chrome}"` | 客户端 `client-fingerprint:` |
+| `self_sign` | bool | `true` | `all.sh:80-81` 的 `--self-sign` → `CERT_MODE=self`；`all.sh:73` 的 `ALL_CERT_MODE=real\|self\|none` | 片段 `certificate:`/`private-key:` + 客户端 `skip-cert-verify:`（自签 ⇔ openssl 的 issuer==subject） |
+
+**按档位分开**（不适用的字段不出现；`data.require` 会写出该档位的 `reality`/`tls` 真值）：
+
+| 协议名（`protocols`） | 落盘档位 `gen` | `field_keys` |
+|---|---|---|
+| `vless` | `vless-ws`（TLS+WS） | `port, enc, fp, self_sign` |
+| `reality` | `reality`（VLESS+Reality） | `port, enc, dest, fp` |
+| `hysteria2` | `hysteria2` | `port, self_sign` |
+| `tuic` | `tuicv5` | `port, self_sign` |
+
+gen 档位名也可以直接传（`--proto reality-grpc` / `xhttp-tls` / `xhttp-cdn` …），
+字段表按同一套判据算：`xhttp-cdn` 这类 `tls=2`（CDN 只认真证书）的档位**不导出**
+`self_sign`。
+
+### 故意**不**导出的字段（`data.excluded` 里逐条带理由）
+
+| 名字 | 为什么不导出 |
+|---|---|
+| `tls` | `--no-tls` 的真实语义是"跳过**所有**需要证书的协议"（`all.sh:836`、`2354-2356`），不是 listener 的 `tls: false`。已接通协议的 gen 行 `require-tls` 列全是 `1`/`2`，`tls=false` 只会让该档位被跳过（create 必失败）；仓库里也没有明文档位（`all.sh:2893` 的 `# 明文档 (无 TLS)` 是空注释）。导出一个只能用默认值的开关 = 撒谎。 |
+| `cert` / `key` | mihomo 的证书**不是参数**：`CERTS_DIR=<root>/conf/certs` + `find_cert()`/`scan_certs()` 自动挑（按内容判证书/私钥、按归一化名字配对）。没有 `--cert`/`--key` 旗标，面板只能整体选 `self_sign`。 |
+| `up` | hysteria2 服务端限速（Brutal）只有交互面板能设，未接 `--params`。 |
+| `hop` | 端口跳变有两档（内核原生区间 / iptables DNAT），只接了原生区间（`port=a-b`）。 |
+
+### 回读校验（为什么必须有）
+
+mihomo 对**未知键静默忽略**、`mihomo -t` 照样通过。所以 `create` 在每个字段
+写完后都回读**落盘文件本身**（片段 / 客户端产物 / merge 后的 `conf/config.yaml`
+三处），任一条对不上就 `INTERNAL(1)` 并在 `data.verified.errors` 里指名是哪一条：
+
+- `dest` → 片段 `reality-config.dest` 必须是 `<域名>:443` 且 `server-names` 含该域名，
+  客户端 `sni` 必须等于它，merge 后 listener 的 `reality-config.dest` 必须一致；
+- `fp` → 客户端产物的 `client-fingerprint` 必须等于请求值（这个键服务端片段里没有）；
+- `self_sign` → 片段 `certificate:` 指向的证书必须真的自签（`openssl x509`
+  的 issuer==subject），客户端 `skip-cert-verify` 必须与之一致（自签 true、真证书 false）。
+
 ## 6. PCC 侧的相关文档（改契约时一起看）
 
 - `docs/engineering-knowledge/pcc/integration.md` §4 数据归属、§8 kctl 分发

@@ -15,9 +15,12 @@
 #   kctl.sh client remove      --source-id <ID> [--json]
 #   kctl.sh client check|apply [--json]
 #   kctl.sh server nodes       [--json]
-#   kctl.sh server node schema --proto <vless|hysteria2|tuic|gen-id> [--json]
+#   kctl.sh server node schema --proto <vless|reality|hysteria2|tuic|gen-id> [--json]
 #   kctl.sh server node create --proto <gen-id|协议名> [--port N|"a-b"] [--domain D]
 #                              [--params '<json>'] [--timeout S] [--json]
+#     --params 认的键（**按档位**分，见 server node schema 的 field_keys）：
+#        port / enc / dest / fp / self_sign + domain（流程键）
+#      不适用本档位的键 → INVALID_ARGUMENT(2) + data.field（不静默忽略）
 #   kctl.sh server node remove --name <片段名|tag> [--timeout S] [--json]
 #   kctl.sh server node export [--name <片段名|listener 名>] [--json]
 #   kctl.sh server node set-endpoint --name <片段名|listener 名> --server <域名> [--sni <域名>] [--port N] [--json]
@@ -445,15 +448,32 @@ cmd_capabilities() {
   # 缺它就既导不出字段表、也调用不了生成器 —— 两个命令一律如实报 false。
   local al_ok="false" al_reason=""
   if [[ -f "$ROOT/src/conf/all.sh" ]]; then al_ok="true"; else al_reason="缺少 src/conf/all.sh（服务端组件未安装？）"; fi
+  # 每个协议的字段表**现算**（_m_node_field_keys 是唯一真源，schema 命令用的是
+  # 同一个函数）。能力表里也不许手抄第二份 —— 抄了就会和 schema 漂。
+  local cap_fields cap_protos=""
+  cap_protos="$(_m_node_schema_protos)"
+  cap_fields="$(
+    for _p in $cap_protos; do
+      _g="$(_m_node_proto_alias "$_p" 2>/dev/null)" || _g=""
+      [[ -n "$_g" ]] || continue
+      printf '%s:%s\n' "$_p" "$(_m_node_field_keys "$_g" | tr '\n' ',' | sed 's/,$//')"
+    done
+  )"
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" \
                           "$has_configd" "$has_bin" "$has_pyyaml" "$u_ok" "$u_reason" \
-                          "$al_ok" "$al_reason" <<'PY'
+                          "$al_ok" "$al_reason" "$cap_protos" "$cap_fields" <<'PY'
 import json, sys
 role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml, uok, ureason, \
-    alok, alreason = sys.argv[1:15]
+    alok, alreason, cap_protos, cap_fields = sys.argv[1:17]
 b = lambda s: s == "true"
 al_ok = b(alok)
 al_reason = alreason or None
+PROTOS = [p for p in cap_protos.split() if p]
+FIELDS = {}
+for line in cap_fields.splitlines():
+    if ":" in line:
+        _p, _f = line.split(":", 1)
+        FIELDS[_p] = [x for x in _f.split(",") if x]
 # 两条新命令的门控逐项对齐实现里的真实闸门（cmd_server_config_validate /
 # cmd_server_node_export），不另写一套判据。
 v_ok = b(hcd) and b(hbin)
@@ -487,41 +507,75 @@ print(json.dumps({
                            "reason": None if b(hc) else reason},
     "server.nodes":       {"supported": b(hs), "since": 1 if b(hs) else None,
                            "reason": None if b(hs) else "未安装服务端组件"},
-    # create：编排 all.sh --only <proto> --quick --self-sign，上游零改动。
+    # create：编排 all.sh --only <proto> --quick [--self-sign] [--dest] [--fp]，上游零改动。
     # 协议名单直接读 all.sh 的 ALL_GEN_IDS，不维护第二份。
     "server.node.create": {"supported": True, "since": 1,
                            "fields_source": "server node schema",
-                           "protocols": ["vless", "hysteria2", "tuic"],
+                           "protocols": PROTOS,
                            "note": "kctl 编排 all.sh --only --quick；--proto 必填（gen 档位名或 schema 协议名）"},
-    # create --params：R2-2 新增。PCC 的 node_schema.create_supported() 认的是
-    # **这一条**（不是上面那条）—— 只声明 server.node.create 而漏了这条，面板
-    # 会认为内核不收 --params 并直接拒绝建节点。
+    # create --params：R2-2 新增，R5-M 扩字段（dest/fp/self_sign）。
+    # PCC 的 node_schema.create_supported() 认的是**这一条**（不是上面那条）——
+    # 只声明 server.node.create 而漏了这条，面板会认为内核不收 --params 并直接拒绝建节点。
+    #   fields = 每个协议**现算**的字段表（与 server node schema 的 field_keys 同源）
     #   receipt = 回执里一定会出现的键；read_back_verify = 每个新字段都回读落盘
     #   YAML 复核（mihomo 对未知键静默忽略，`mihomo -t` 照样通过）。
     "server.node.create.params": (
         {"supported": b(hs) and al_ok, "since": 2, "json": True,
-         "protocols": ["vless", "hysteria2", "tuic"],
-         "fields": {"vless": ["port", "enc"], "hysteria2": ["port"], "tuic": ["port"]},
+         "protocols": PROTOS,
+         "fields": FIELDS,
          "params_only_keys": ["domain"],
          "flags_override_params": ["port", "domain"],
          "port_range": {"min": 1024, "max": 65535, "max_span": 200,
                         "native": True,
                         "iptables": False},
-         "enc": {"protocols": ["vless"], "default": False,
+         # enc 的适用面是**listener 类型 vless**（reality 也是 vless listener）
+         "enc": {"protocols": ["vless", "reality"],
+                 "default": False,
                  "keygen": ["mihomo generate vless-mlkem768",
                             "mihomo generate vless-x25519"],
                  "writes": ["listener.decryption", "client.encryption"]},
+         # R5-M：三项新字段的真源与落点（都是表驱动 / 现读, 不手抄取值）
+         "dest": {"protocols": ["reality"],
+                  "source": "all.sh --dest / ALL_REALITY_DEST + resolve_batch_dest",
+                  "writes": ["listener.reality-config.dest",
+                             "listener.reality-config.server-names",
+                             "client.sni"],
+                  "default": None},
+         "fp": {"protocols": ["vless", "reality"],
+                "source": "all.sh M_FP_VALUES（现读）+ CLIENT_FP=${CLIENT_FP:-chrome}",
+                "values_from": "src/conf/all.sh:188 M_FP_VALUES",
+                "writes": ["client.client-fingerprint"],
+                "default": "chrome"},
+         "self_sign": {"protocols": ["vless", "hysteria2", "tuic"],
+                       "source": "all.sh --self-sign → CERT_MODE=self / "
+                                 "ALL_CERT_MODE=real|self",
+                       "writes": ["listener.certificate", "listener.private-key",
+                                  "client.skip-cert-verify"],
+                       "default": True,
+                       "forced_real_when": "gen 表的 tls 列 != 1（REALITY 系根本没有"
+                                           "证书段；CDN 系只认真证书）"},
+         "excluded_fields": [
+             {"name": "tls", "reason": "--no-tls 是「跳过所有需要证书的协议」的"
+                                       "流程开关，不是 listener 的 tls: false；"
+                                       "已接通协议的 gen 行 require-tls 列全为 1/2，"
+                                       "false 只会让该档位被跳过 → 不导出"},
+             {"name": "cert", "reason": "mihomo 用 conf/certs + find_cert()/scan_certs() "
+                                        "自动挑证书，没有 --cert/--key"},
+             {"name": "key", "reason": "同上"}],
          "receipt": ["used_defaults", "effective", "overridden_by_flags",
                      "verified", "client_config"],
          "read_back_verify": True,
+         "read_back_targets": ["fragment", "client", "merged"],
          "reason": None if (b(hs) and al_ok) else al_reason}
         if (b(hs) and al_ok) else
         {"supported": False, "since": None, "reason": al_reason}),
     # schema：字段表真源（只读）。没有 src/conf/all.sh 就连 gen 名单都读不出，
     # 所以前置就是它 —— 与 cmd_server_node_schema 里的闸门同一个判据。
     "server.node.schema": ({"supported": True, "since": 2, "json": True,
-                            "protocols": ["vless", "hysteria2", "tuic"],
-                            "note": "字段名与 create --params 的键同源；port 带 range:true（允许 a-b 区间）",
+                            "protocols": PROTOS,
+                            "fields_by_proto": FIELDS,
+                            "note": "字段名与 create --params 的键同源；port 带 range:true（允许 a-b 区间）；"
+                                    "字段适用性来自 all.sh 的 gen 表（reality/tls 两列）+ listener 类型",
                             "argv": ["--proto", "--json"]}
                            if al_ok else
                            {"supported": False, "reason": al_reason}),
@@ -1078,10 +1132,19 @@ PY
 # ------------------------------------------------------------------ 字段表 / 参数层
 # 契约: handoff/design-2026-12-12/R2-CONTRACT.md §2
 #
-# 本轮接通的**最小**协议集（标题写的就是"最小 schema"）：
-#   vless（enc + port） / hysteria2（port） / tuic（port）
+# 已接通的协议集（R5-M 起加入 reality）：
+#   vless（→ 档位 vless-ws：TLS+WS） / reality（→ 档位 reality：VLESS+Reality）
+#   hysteria2 / tuic
 # 其它协议一律 UNSUPPORTED(3) + 可用清单 —— **不列没接通的**（§0.3 能力表不许撒谎）。
-_m_node_schema_protos() { printf 'vless hysteria2 tuic'; }
+#
+# 为什么把 reality 单独列进来（R5-M 决策）：
+#   `dest` 字段（REALITY 握手目标）**只对 reality 系档位有真源**（生成器写
+#   reality-config.dest / server-names）。vless 的默认档位是 vless-ws（TLS+WS），
+#   它根本没有 reality 段，`--dest` 对它不落任何东西。所以只要不把 reality 摆到
+#   协议表里，面板就永远看不到 dest —— 那等于声称 export 了一个用不上的字段。
+#   reality 本来就是 all.sh 的真实档位（gen reality "VLESS+Reality" 1 0 reality），
+#   create --proto reality 一直可用；这里只是把它**如实**加进协议表。
+_m_node_schema_protos() { printf 'vless reality hysteria2 tuic'; }
 
 # 档位（gen id）→ 管理协议名。真源是 all.sh 的
 #   gen <id> "标签" <reality> <tls> <管理协议> <生成函数>
@@ -1128,10 +1191,88 @@ _m_node_listener_type() {  # $1=管理协议 → 空=不认识
 _m_node_proto_alias() {  # $1=schema 协议名 → 默认 gen 档位
   case "$1" in
     vless)     printf 'vless-ws' ;;   # TLS+WS：不需要 Reality 密钥，自签即可用
+    reality)   printf 'reality' ;;    # 同名档位（VLESS+Reality），映射是恒等
     hysteria2) printf 'hysteria2' ;;
     tuic)      printf 'tuicv5' ;;
     *)         printf '' ;;
   esac
+}
+
+# schema 协议名 → listener 类型。create 与 schema 都用它，不各写一份。
+_m_node_proto_ltype() {  # $1=schema 协议名 → vless|hysteria2|tuic（空=不认识）
+  case "$1" in
+    vless|reality) printf 'vless' ;;
+    hysteria2)     printf 'hysteria2' ;;
+    tuic)          printf 'tuic' ;;
+    *)             printf '' ;;
+  esac
+}
+
+# gen 行的 **reality / tls 两列**（真源：src/conf/all.sh 的 gen 表，现读现算）。
+#   gen <id> "<标签>" <需要reality> <需要tls> <管理协议> <生成函数> [参数...]
+# 返回: "reality tls"（每列一个数字；tls: 0=不用证书 1=可用自签 2=必须真证书/CDN）
+# 认不出来的档位返回非 0 —— 不许猜。
+_m_node_gen_flags() {  # $1=gen id
+  local allsh="$ROOT/src/conf/all.sh"
+  [[ -f "$allsh" ]] || return 1
+  python3 - "$allsh" "$1" <<'PY'
+import re, sys
+path, want = sys.argv[1:3]
+pat = re.compile(r'^\s*gen\s+(\S+)\s+"[^"]*"\s+(\d+)\s+(\d+)\s+')
+with open(path, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        m = pat.match(line)
+        if m and m.group(1) == want:
+            print(m.group(2), m.group(3))
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# client-fingerprint 的**合法取值**：只认 all.sh 里的 M_FP_VALUES 那一行
+# （all.sh:188 `M_FP_VALUES="chrome firefox safari edge ios android random"`）。
+# 不在这里抄第二份 —— all.sh 增删指纹时 schema 与参数校验自动跟上。
+_m_node_fp_values() {  # stdout: 空格分隔的取值；读不到返回非 0
+  local allsh="$ROOT/src/conf/all.sh" v=""
+  [[ -f "$allsh" ]] || return 1
+  v="$(sed -n 's/^M_FP_VALUES="\(.*\)"[[:space:]]*$/\1/p' "$allsh")"
+  [[ -n "$v" ]] || return 1
+  printf '%s\n' "$v"
+}
+
+# 某档位（gen）**适用**的字段名，每行一个，顺序 = 渲染顺序。
+#
+# 这是唯一一份适用性判据：schema 的字段表、create 的 --params 白名单、
+# 测试里的对照表全部调这个函数，不许各写一份（本项目 10+ 次事故都是
+# "两处必须一致但没人保证"）。
+#
+# 每条判据的真源（不是拍脑袋）：
+#   port       全部档位 —— 片段里总有独占一行的 `port:`
+#   enc        listener 类型 vless —— decryption 只认 vless（R2-2）
+#   dest       gen 表 reality 列 == 1 —— 生成器写 reality-config.dest/server-names
+#   fp         listener 类型 vless —— 客户端产物写 client-fingerprint
+#   self_sign  gen 表 tls 列 == 1 —— 档位真用证书且自签可用
+#              （tls==2 是 CDN 档位：CF 回源不认自签，写自签必然被跳过 → 不导出）
+#
+# 关于 **tls 字段不导出**（与契约 §1.3 表格的差异，报告里已列证据）：
+#   `--no-tls` 的真实语义是"跳过所有需要证书的协议"（all.sh:836、2354-2356），
+#   不是 listener 的 `tls: false`；已接通协议的 require-tls 列全是 1/2，
+#   所以 tls=false 只会让 all.sh **跳过该档位**（create 必失败），
+#   仓库里也没有"明文档位"（all.sh:2893 的 `# 明文档 (无 TLS)` 是空注释）。
+#   导出一个永远只能用默认值的开关 = 撒谎，故不导出。
+_m_node_field_keys() {  # $1=gen id → 每行一个字段名；认不出的档位返回 1
+  local gen="${1:-}" flags reality tls mproto ltype
+  [[ -n "$gen" ]] || return 1
+  flags="$(_m_node_gen_flags "$gen")" || return 1
+  read -r reality tls <<<"$flags"
+  mproto="$(_m_node_gen_mproto "$gen" 2>/dev/null)" || mproto=""
+  ltype="$(_m_node_listener_type "$mproto")"
+  printf 'port\n'
+  if [[ "$ltype" == "vless" ]]; then printf 'enc\n'; fi
+  if [[ "$reality" == "1" ]]; then printf 'dest\n'; fi
+  if [[ "$ltype" == "vless" ]]; then printf 'fp\n'; fi
+  if [[ "$tls" == "1" ]]; then printf 'self_sign\n'; fi
+  return 0
 }
 
 # 端口：单个 `1024-65535`，或区间 `a-b`（1024<=a<=b<=65535 且 b-a<=200）。
@@ -1173,20 +1314,43 @@ _m_node_is_range() { [[ "$1" == *-* ]]; }
 #   未知键 / 类型错 / 该协议不认这个键 → INVALID_ARGUMENT(2) + data.field。
 # 输出:  FIELD<TAB>name<TAB>value（bool 已规范化成 1/0）
 #        ERR<TAB>field<TAB>message  + 退出码 2
-_m_node_params_parse() {  # $1=json $2=listener type
-  python3 - "$1" "$2" <<'PY'
-import json, sys
-raw, ltype = sys.argv[1:3]
+#
+# $3 = 本档位**适用**的字段名（空格分隔，来自 _m_node_field_keys —— 唯一真源）。
+# 白名单由调用方传进来，而不是这个函数里再写一份 "字段→协议" 表：那样又有
+# 两处必须一致（schema 一处、校验一处），迟早漂。
+_m_node_params_parse() {  # $1=json $2=listener type $3=allowed fields $4=fp 取值表
+  python3 - "$1" "$2" "${3:-}" "${4:-}" <<'PY'
+import json, re, sys
+raw, ltype, allowed_s, fp_s = sys.argv[1:5]
+ALLOWED = [k for k in allowed_s.split() if k]
+# domain 是**流程键**（= create 的 --domain 旗标），不是节点字段：不进 schema 的
+# 字段表，但 --params 里一直收（R2-2 起就是这个行为，别在这里收窄）。
+ALLOWED = ALLOWED + ["domain"]
+FP_VALUES = [v for v in fp_s.split() if v]
 
-# 字段 → 适用协议（"all" = 全部 listener；"vless" = 只有 vless listener）。
-# 这就是 schema 那张表的**同一份**判据：schema 列出来的字段这里必须能收，
-# schema 没列的这里必须拒 —— 两边不许各自漂移。
-ALLOWED = {"port": "all", "enc": "vless", "domain": "all"}
+# 字段"为什么不属于这个档位"的说明（只是解释文案，不是策略 —— 策略在上面
+# 那份白名单里，来自 kctl 的 _m_node_field_keys）。
+WHY = {
+    "enc": "只适用于 vless 系 listener（decryption 只认 vless）",
+    "dest": "只适用于 REALITY 档位（生成器写 reality-config.dest / server-names）",
+    "fp": "只适用于 vless 系 listener（客户端产物要写 client-fingerprint）",
+    "self_sign": "只适用于需要证书的档位（本档位不用证书，或 CDN 档位不认自签）",
+}
+DOMAIN_RE = re.compile(r'^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+                       r'(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$')
 
 
 def fail(field, msg):
     print("ERR\t%s\t%s" % (field or "", msg))
     raise SystemExit(2)
+
+
+def as_bool(v, field):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0"):
+        return "1" if v.strip().lower() in ("true", "1") else "0"
+    fail(field, "%s 必须是布尔值 true/false，收到 %r" % (field, v))
 
 
 try:
@@ -1200,18 +1364,14 @@ out = []
 for k, v in d.items():
     key = str(k)
     if key not in ALLOWED:
-        fail(key, "未知字段 `%s`（本协议可用: %s）"
-             % (key, ", ".join(sorted(ALLOWED))))
-    if ALLOWED[key] == "vless" and ltype != "vless":
-        fail(key, "字段 `%s` 只适用于 vless（当前 listener 类型: %s）"
-             % (key, ltype or "?"))
-    if key == "enc":
-        if isinstance(v, bool):
-            out.append(("enc", "1" if v else "0"))
-        elif isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0"):
-            out.append(("enc", "1" if v.strip().lower() in ("true", "1") else "0"))
-        else:
-            fail("enc", "enc 必须是布尔值 true/false，收到 %r" % (v,))
+        # 全局认识的字段但不属于本档位 → 说清为什么；完全不认识的键 → 列可用清单。
+        if key in WHY:
+            fail(key, "字段 `%s` %s（当前 listener 类型: %s）"
+                 % (key, WHY[key], ltype or "?"))
+        fail(key, "未知字段 `%s`（本档位可用: %s）"
+             % (key, ", ".join(ALLOWED)))
+    if key == "enc" or key == "self_sign":
+        out.append((key, as_bool(v, key)))
     elif key == "port":
         if isinstance(v, bool) or not isinstance(v, (int, str)):
             fail("port", 'port 必须是数字或 "a-b" 区间字符串，收到 %r' % (v,))
@@ -1219,6 +1379,21 @@ for k, v in d.items():
         if not s:
             fail("port", "port 不能为空（要么给数字/区间，要么整项不传＝内核自挑）")
         out.append(("port", s))
+    elif key == "dest":
+        if v is None:
+            fail("dest", "dest 不能为空（要么给域名，要么整项不传＝每次从域名池现取+实测）")
+        s = str(v).strip().lower()
+        if not s:
+            fail("dest", "dest 不能为空（要么给域名，要么整项不传＝每次从域名池现取+实测）")
+        if len(s) > 253 or not DOMAIN_RE.match(s) or re.match(r'^[0-9.]+$', s):
+            fail("dest", "dest 必须是域名（不是 IP，也不是空串），收到 %r" % (v,))
+        out.append(("dest", s))
+    elif key == "fp":
+        s = "" if v is None else str(v).strip()
+        if s not in FP_VALUES:
+            fail("fp", "fp 取值必须是 %s 之一（真源: all.sh 的 M_FP_VALUES），收到 %r"
+                 % ("/".join(FP_VALUES) or "?", v))
+        out.append(("fp", s))
     else:                                                   # domain
         out.append((key, "" if v is None else str(v).strip()))
 
@@ -1288,16 +1463,13 @@ cmd_server_node_schema() {
   [[ -f "$allsh" ]] || _json_fail UNSUPPORTED \
     "找不到 $allsh（服务端组件未安装？）" '{"reason":"no_all_sh"}' 3
 
-  # 入参既可以是协议名（vless/hysteria2/tuic，PCC 用这个），也可以是档位
-  # （vless-ws/hysteria2/tuicv5，命令行用这个）—— 两者都能解析到 listener 类型。
+  # 入参既可以是协议名（vless/reality/hysteria2/tuic，PCC 用这个），也可以是档位
+  # （vless-ws/reality/tuicv5 …，命令行用这个）—— 两者都能解析到 listener 类型。
   local ltype="" fam="" mproto=""
   if [[ " $(_m_node_schema_protos) " == *" $proto "* ]]; then
     fam="$proto"
-    case "$proto" in
-      vless)     ltype="vless" ;;
-      hysteria2) ltype="hysteria2" ;;
-      tuic)      ltype="tuic" ;;
-    esac
+    mproto="$proto"
+    ltype="$(_m_node_proto_ltype "$proto")"
   else
     mproto="$(_m_node_gen_mproto "$proto" 2>/dev/null)" || mproto=""
     if [[ -n "$mproto" ]]; then
@@ -1313,7 +1485,7 @@ cmd_server_node_schema() {
   if [[ -z "$fam" ]]; then
     local genids; genids="$(_m_node_gen_ids)"
     _json_fail UNSUPPORTED \
-      "协议 $proto 的字段表尚未接通（本轮只做了 $(_m_node_schema_protos)；create 仍可用 gen 档位名: $genids）" \
+      "协议 $proto 的字段表尚未接通（已接通: $(_m_node_schema_protos)；create 仍可用 gen 档位名: $genids）" \
       "$(python3 -c 'import json,sys; print(json.dumps({"field":"proto","value":sys.argv[1],"protocols":sys.argv[2].split()}, ensure_ascii=False))' \
           "$proto" "$(_m_node_schema_protos)")" 3
   fi
@@ -1334,12 +1506,37 @@ cmd_server_node_schema() {
     gen="$proto"
   fi
 
-  emit "$(python3 - "$fam" "$proto" "$ltype" "$gen" "$proto_alias" <<'PY'
-import json, sys
-fam, requested, ltype, gen, proto_alias = sys.argv[1:6]
-proto_alias = proto_alias == "true"
+  # ---- 字段适用性：唯一真源是 all.sh 的 gen 表（reality/tls 两列）+ listener 类型 ----
+  # 不在这里写第二份 "哪个协议有哪个字段" 的表：schema、create 的 --params 白名单
+  # 都调 _m_node_field_keys，测试还会拿生成器的函数体反向核对（见
+  # tests/test_node_params.sh 的 C 段），三方必须同时对得上。
+  local gen_flags reality tls_field field_keys fpvals
+  gen_flags="$(_m_node_gen_flags "$gen")" || _json_fail INTERNAL \
+    "档位 $gen 不在 all.sh 的 gen 表里（ALL_GEN_IDS 与 gen 行漂移了？）" \
+    '{"field":"proto"}' 1
+  read -r reality tls_field <<<"$gen_flags"
+  field_keys="$(_m_node_field_keys "$gen")" || _json_fail INTERNAL \
+    "算不出档位 $gen 的字段表（_m_node_field_keys 失败）" '{"field":"proto"}' 1
+  fpvals="$(_m_node_fp_values 2>/dev/null)" || fpvals=""
+  if [[ " $field_keys " == *" fp "* && -z "$fpvals" ]]; then
+    _json_fail INTERNAL \
+      "读不到 all.sh 的 M_FP_VALUES（fp 字段的取值真源），不能导出 fp 字段" \
+      '{"field":"fp"}' 1
+  fi
 
-LABEL = {"vless": "VLESS", "hysteria2": "Hysteria2", "tuic": "TUIC v5"}
+  emit "$(python3 - "$fam" "$proto" "$ltype" "$gen" "$proto_alias" \
+                       "$reality" "$tls_field" "$field_keys" "$fpvals" <<'PY'
+import json, sys
+(fam, requested, ltype, gen, proto_alias, reality, tls_field,
+ field_keys, fpvals) = sys.argv[1:10]
+proto_alias = proto_alias == "true"
+reality = reality == "1"
+tls_field = int(tls_field or "0")
+keys = [k for k in field_keys.split() if k]
+fpvals = [v for v in fpvals.split() if v]
+
+LABEL = {"vless": "VLESS", "reality": "VLESS", "hysteria2": "Hysteria2",
+         "tuic": "TUIC v5"}
 
 FIELDS = []
 
@@ -1359,42 +1556,88 @@ def fld(name, label, typ, default=None, required=False, group="basic",
     FIELDS.append(f)
 
 
-# ---- port：三种协议都有，且都支持区间 --------------------------------
-fld("port", "监听端口", "port",
-    help="单个端口（1024-65535）或区间 \"a-b\"（1024<=a<=b<=65535、跨度<=200）。"
-         "留空 = 内核自己从空闲端口里挑一个（回执 effective.port 会写真值）。"
-         "区间是 mihomo **内核原生**的多端口监听（BaseOption.Port → "
-         "NewUnsignedRanges，逐端口真 listening），不写 iptables/DNAT。",
-    range=True)
-
-# ---- enc：只有 vless ------------------------------------------------
-if fam == "vless":
-    fld("enc", "后量子会话加密 (ENC)", "bool", default=False,
-        group="advanced", advanced=True,
-        help="true = 用内核自己的命令（mihomo generate vless-mlkem768，退而 "
-             "vless-x25519）现场生成一对密钥：服务端 listener 写 decryption、"
-             "客户端产物写 encryption。两半必须成对，拧反会整份配置不加载。"
-             "内核命令不可用时返回 UNSUPPORTED(3)，不会退回明文。"
-             "与 Reality 组合未做真机握手验证。")
+# ---- 字段按 keys 的顺序渲染（keys 来自 kctl 的 _m_node_field_keys）------
+for key in keys:
+    if key == "port":
+        # port：全部档位都有，且都支持区间
+        fld("port", "监听端口", "port",
+            help="单个端口（1024-65535）或区间 \"a-b\"（1024<=a<=b<=65535、跨度<=200）。"
+                 "留空 = 内核自己从空闲端口里挑一个（回执 effective.port 会写真值）。"
+                 "区间是 mihomo **内核原生**的多端口监听（BaseOption.Port → "
+                 "NewUnsignedRanges，逐端口真 listening），不写 iptables/DNAT。",
+            range=True)
+    elif key == "enc":
+        fld("enc", "后量子会话加密 (ENC)", "bool", default=False,
+            group="advanced", advanced=True,
+            help="true = 用内核自己的命令（mihomo generate vless-mlkem768，退而 "
+                 "vless-x25519）现场生成一对密钥：服务端 listener 写 decryption、"
+                 "客户端产物写 encryption。两半必须成对，拧反会整份配置不加载。"
+                 "内核命令不可用时返回 UNSUPPORTED(3)，不会退回明文。"
+                 "与 Reality 组合未做真机握手验证。")
+    elif key == "dest":
+        fld("dest", "REALITY 握手目标 (dest)", "text", default=None,
+            group="reality",
+            help="写进片段 reality-config.dest（值 = 域名:443）与 server-names，"
+                 "客户端产物写 sni。真源 = all.sh 的 --dest / ALL_REALITY_DEST。"
+                 "留空 = 每次从域名池现取并实测握手（all.sh 的默认行为，回执里"
+                 "effective.dest 会是实测通过的那个域名）。只适用于 REALITY 档位。")
+    elif key == "fp":
+        fld("fp", "客户端 uTLS 指纹 (client-fingerprint)", "enum",
+            default="chrome", group="advanced", advanced=True,
+            values=fpvals,
+            help="写客户端产物的 client-fingerprint（= 客户端 hello 的 "
+                 "uTLS 指纹）。取值来自 all.sh 的 M_FP_VALUES（现读，不手抄）；"
+                 "内核遇到不认识的指纹**只打一条 warn 就静默降级成原生 TLS**，"
+                 "所以 schema 与参数层都直接拒。默认 chrome 同样是 all.sh 的"
+                 "默认值（CLIENT_FP=${CLIENT_FP:-chrome}）。")
+    elif key == "self_sign":
+        fld("self_sign", "使用自签证书", "bool", default=True, group="cert",
+            help="true = 给 all.sh 传 --self-sign（ALL_CERT_MODE=self）：没有真证书"
+                 "时现生成自签，客户端产物写 skip-cert-verify: true。"
+                 "false = ALL_CERT_MODE=real：只用本机真证书；本机没有真证书时该"
+                 "协议会被 all.sh 跳过 → create 返回 UNSUPPORTED(3)（不会偷偷自签）。"
+                 "真源 = all.sh 的 --self-sign / ALL_CERT_MODE。")
 
 data = {
     "kernel": "mihomo",
     "proto": fam,
     "requested_proto": requested,
-    "protocol_label": LABEL.get(fam, fam.upper()),
+    "protocol_label": (LABEL.get(fam, fam.upper()) + " + REALITY") if reality
+                      else LABEL.get(fam, fam.upper()),
     "listener_type": ltype,
     # ★ gen: 用这个协议名建节点时**真正落盘的档位名**（= all.sh 的 gen id）。
-    #   proto_alias=true 表示"传进来的是协议名、内核做了映射"（vless→vless-ws）；
-    #   false 表示传进来的本来就是档位名（例如 --proto reality），没有映射。
+    #   proto_alias=true 表示"传进来的是协议名、内核做了协议名→档位的解析"
+    #   （vless→vless-ws、tuic→tuicv5；reality/hysteria2 是同名恒等映射）；
+    #   false 表示传进来的本来就是档位名（例如 --proto reality-xhttp）。
     #   两者都来自 kctl.sh 的 _m_node_proto_alias（create 用的是同一个函数）。
     "gen": gen,
     "proto_alias": proto_alias,
-    "protocols": ["vless", "hysteria2", "tuic"],
+    "protocols": ["vless", "reality", "hysteria2", "tuic"],
     "fields": FIELDS,
+    # field_keys: 本档位字段名的**机器可读**清单（顺序 = fields 的渲染顺序）。
+    # PCC 侧不必读完 help 就知道有哪些键；也是 create --params 的白名单。
+    "field_keys": keys,
+    # 档位的两列真值（来自 all.sh 的 gen 行），调用方据此解释"为什么没有某个字段"
+    "require": {"reality": reality, "tls": tls_field},
     # create 命令行层的键（不进字段表：它们是 --proto 之外的 flag）
     "params_only_keys": ["domain"],
-    "generated": ["decryption", "encryption"] if fam == "vless" else [],
+    "generated": ["decryption", "encryption"] if ltype == "vless" else [],
     "excluded": [
+        # 契约 §1.3 的 tls 字段：**不导出**，理由是全链路的真源只有流程开关
+        # --no-tls（"跳过所有需要证书的协议"），不是 listener 的 tls: false。
+        # 已接通协议的 gen 行 require-tls 列都是 1/2，tls=false 只会让
+        # all.sh 跳过该档位（create 必失败）；仓库里也没有明文档位。
+        {"name": "tls", "reason": "all.sh 的 --no-tls 语义是「跳过所有需要证书的协议」"
+                                  "（all.sh:836、2354-2356），不是 listener 的 tls: false；"
+                                  "已接通协议的 gen 行 require-tls 列全是 1/2，"
+                                  "tls=false 会让该档位被跳过 → create 必失败。"
+                                  "没有真源就不导出（导出一个只能用默认值的开关＝撒谎）"},
+        {"name": "cert", "reason": "mihomo 的证书不是参数：all.sh 用 CERTS_DIR="
+                                   "<root>/conf/certs + find_cert()/scan_certs() 自动挑，"
+                                   "没有 --cert/--key 旗标。只能整体选 self_sign，"
+                                   "不能指定路径"},
+        {"name": "key", "reason": "同上（与 cert 成对，私钥由 find_cert 配对选出，"
+                                  "不是参数）"},
         {"name": "up", "reason": "hysteria2 服务端限速（Brutal）本轮未接 --params，"
                                  "只有交互面板能设"},
         {"name": "hop", "reason": "端口跳变有两档（内核原生区间 / iptables DNAT），"
@@ -1408,6 +1651,15 @@ data = {
             "keys": "mihomo generate vless-mlkem768|vless-x25519 的 "
                     "[Server] decryption / [Client] encryption 两行",
             "gen_ids": "src/conf/all.sh 的 ALL_GEN_IDS 与 gen 行（现读，不手抄）",
+            "field_applicability": "src/conf/all.sh 的 gen 行第 3/4 列"
+                                   "（需要reality / 需要tls）+ _m_node_listener_type；"
+                                   "kctl 的 _m_node_field_keys 是唯一判据",
+            "dest": "src/conf/all.sh:79-89（--dest → ALL_REALITY_DEST）+ "
+                    "resolve_batch_dest()；生成器写 reality-config.dest / server-names",
+            "fp": "src/conf/all.sh:188 M_FP_VALUES + CLIENT_FP=${CLIENT_FP:-chrome}（:64）；"
+                  "客户端产物写 client-fingerprint",
+            "self_sign": "src/conf/all.sh:80-81（--self-sign → CERT_MODE=self）+ "
+                         "ALL_CERT_MODE=real|self|none（:73）；客户端产物写 skip-cert-verify",
         },
         "range": {"min": 1024, "max": 65535, "max_span": 200},
         "verified": ["read_back_fragment", "read_back_client", "read_back_merged"],
@@ -1417,6 +1669,7 @@ data = {
         # 两处引用同一个变量，不是两套数据）。
         "gen": gen,
         "proto_alias": proto_alias,
+        "field_keys": keys,
     },
 }
 print(json.dumps(data, ensure_ascii=False))
@@ -1445,8 +1698,8 @@ cmd_server_node_create() {
 
   # --proto 接受两种写法：
   #   ① gen 档位名（vless-ws / hysteria2 / tuicv5 …）—— 历史形态，不变；
-  #   ② schema 的协议名（vless / hysteria2 / tuic）—— PCC 按字段表索引传的是
-  #      这个。映射到默认档位，回执里 proto_alias 如实写实际用了哪个档位。
+  #   ② schema 的协议名（vless / reality / hysteria2 / tuic）—— PCC 按字段表
+  #      索引传的是这个。映射到默认档位，回执里 proto_alias 如实写实际用了哪个档位。
   local gen_ok=0 p
   for p in $ids; do [[ "$p" == "$proto" ]] && { gen_ok=1; break; }; done
   local proto_gen="$proto" proto_alias=""
@@ -1469,12 +1722,29 @@ cmd_server_node_create() {
   mproto="$(_m_node_gen_mproto "$proto_gen" 2>/dev/null)" || mproto=""
   ltype="$(_m_node_listener_type "${mproto:-}")"
 
+  # ---- 字段适用性：唯一真源是 _m_node_field_keys（gen 表 + listener 类型）----
+  # schema 导出的字段表、下面 --params 的白名单、回读校验的期望值全部挂在
+  # 这一个字符串上 —— 三处不可能各自漂。
+  local field_keys=""
+  field_keys="$(_m_node_field_keys "$proto_gen" | tr '\n' ' ')" || field_keys=""
+  field_keys="${field_keys% }"
+  [[ -n "$field_keys" ]] || _json_fail UNSUPPORTED \
+    "档位 $proto_gen 的字段适用性算不出来（all.sh 的 gen 表里没有它？）" \
+    '{"field":"proto"}' 3
+  local gen_flags reality tls_field
+  gen_flags="$(_m_node_gen_flags "$proto_gen")" || _json_fail INTERNAL \
+    "档位 $proto_gen 不在 all.sh 的 gen 表里（ALL_GEN_IDS 与 gen 行漂移了？）" \
+    '{"field":"proto"}' 1
+  read -r reality tls_field <<<"$gen_flags"
+
   # ---- --params：全部校验在调内核之前 ----
   local -a given=()  # 本次**显式**给的字段名（含 flag）
-  local p_port p_enc p_domain
+  local p_port p_enc p_domain p_dest p_fp p_self_sign
+  local fpvals=""
+  fpvals="$(_m_node_fp_values 2>/dev/null)" || fpvals=""
   if [[ $has_params -eq 1 ]]; then
     local pv rc_p=0
-    pv="$(_m_node_params_parse "$params_raw" "$ltype")"; rc_p=$?
+    pv="$(_m_node_params_parse "$params_raw" "$ltype" "$field_keys" "$fpvals")"; rc_p=$?
     if [[ $rc_p -ne 0 ]]; then
       local efield emsg
       efield="$(printf '%s\n' "$pv" | awk -F'\t' '$1=="ERR"{print $2; exit}')"
@@ -1483,14 +1753,17 @@ cmd_server_node_create() {
         "$(python3 -c 'import json,sys; print(json.dumps({"field":sys.argv[1] or None,"source":"params"}, ensure_ascii=False))' "$efield")" 2
     fi
     local _k _name _val
-    # python 输出三列：FIELD<TAB>name<TAB>value（值里不会有 TAB —— port/enc/
-    # domain 三个字段都不含空白）。
+    # python 输出三列：FIELD<TAB>name<TAB>value（值里不会有 TAB —— 这些字段
+    # 都不含空白：port/dest/fp 都是单个 token，bool 归一成 1/0）。
     while IFS=$'\t' read -r _k _name _val; do
       [[ "$_k" == "FIELD" ]] || continue
       case "$_name" in
-        port)   p_port="$_val";   given+=(port) ;;
-        enc)    p_enc="$_val";    given+=(enc) ;;
-        domain) p_domain="$_val"; given+=(domain) ;;
+        port)      p_port="$_val";      given+=(port) ;;
+        enc)       p_enc="$_val";       given+=(enc) ;;
+        domain)    p_domain="$_val";    given+=(domain) ;;
+        dest)      p_dest="$_val";      given+=(dest) ;;
+        fp)        p_fp="$_val";        given+=(fp) ;;
+        self_sign) p_self_sign="$_val"; given+=(self_sign) ;;
       esac
     done < <(printf '%s\n' "$pv")
   fi
@@ -1515,6 +1788,39 @@ cmd_server_node_create() {
     enc_set=1
     [[ "${p_enc:-0}" == "1" ]] && enc_want=1
   fi
+
+  # ---- 新字段（R5-M）的取值与默认 -------------------------------------
+  # 铁律：**默认值必须等于"不传这项时 create 实际会用的值"**，否则 schema
+  # 就是在撒谎。三个默认都能在 all.sh 里找到出处：
+  #   dest       没给 → 不传 --dest      → all.sh 每次从域名池现取 + 实测握手
+  #   fp         没给 → 不传 --fp        → all.sh 用 CLIENT_FP 的默认值 chrome
+  #                                       （all.sh:64 `CLIENT_FP="${CLIENT_FP:-chrome}"`）
+  #   self_sign  没给 → true            → 这条命令从 R2-2 起一直传 --self-sign +
+  #                                       ALL_CERT_MODE=self（有真证书也走自签那档）
+  # 例外：gen 表 tls 列 **不是 1** 的档位一律不走自签 ——
+  #   0（REALITY 系）：根本没有证书段，传 --self-sign 只会平白生成一张没人用的
+  #                    自签证书（写盘副作用）；
+  #   2（CDN 系）  ：CF 回源不认自签，写自签必被 all.sh 跳过，只有真证书一条路。
+  local dest_eff="" fp_eff=""
+  if [[ -n "${p_dest:-}" ]]; then
+    if [[ $h_domain -eq 1 && -n "$domain" ]]; then
+      # 旗标优先（契约 §2.3 同一条规矩）：--domain 已把 dest 钉死，params 的
+      # dest 被覆盖 —— 如实记进 overridden_by_flags，不静默丢弃。
+      overridden+=(dest)
+      dest_eff="$domain"
+    else
+      dest_eff="$p_dest"
+    fi
+  else
+    dest_eff="$domain"
+  fi
+  if [[ " ${given[*]:-} " == *" fp "* ]]; then fp_eff="${p_fp:-}"; fi
+  local self_sign_set=0 self_sign_eff=1
+  if [[ " ${given[*]:-} " == *" self_sign "* ]]; then
+    self_sign_set=1
+    [[ "${p_self_sign:-1}" == "0" ]] && self_sign_eff=0
+  fi
+  if [[ "$tls_field" != "1" ]]; then self_sign_eff=0; fi
 
   if [[ -n "$port" ]]; then
     local pwhy
@@ -1594,8 +1900,14 @@ cmd_server_node_create() {
   # 自签证书链路的 SNI 由 all.sh 自己生成，--domain 不参与（见报告"已知限制"）。
   local cdn_dom=""
   case "$proto_gen" in cdn-*|xhttp-cdn) cdn_dom="$domain" ;; esac
-  local -a args=(bash "$allsh" --only "$proto_gen" --quick --self-sign)
-  [[ -n "$domain" ]] && args+=(--dest "$domain")
+  # --self-sign / --dest / --fp 只在这几项**真的要用**时才出现在命令行上：
+  # 不传时 all.sh 的行为与改动前逐字一致（默认 chrome、dest 现取+实测、自签）。
+  local -a args=(bash "$allsh" --only "$proto_gen" --quick)
+  [[ $self_sign_eff -eq 1 ]] && args+=(--self-sign)
+  [[ -n "$dest_eff" ]] && args+=(--dest "$dest_eff")
+  [[ -n "$fp_eff" ]] && args+=(--fp "$fp_eff")
+  local cert_mode="real"
+  [[ $self_sign_eff -eq 1 ]] && cert_mode="self"
 
   # all.sh 里有些生成器默认关着（要靠显式开关才开）。调用方点名要它时替它
   # 打开 —— 都是 all.sh 文件头文档化的开关，不是改上游。vmess/ss 另有
@@ -1611,8 +1923,12 @@ cmd_server_node_create() {
   }
 
   local gate; gate="$(_m_node_gate_env "$proto_gen")"
+  # ALL_CERT_MODE 必须与 --self-sign 说同一件事（all.sh:73 / :80-81）：
+  #   self = 允许自签（有真证书也仍生成自签，客户端 skip-cert-verify: true）
+  #   real = 只用本机真证书，没有就跳过该协议
+  # 两个值都给，不只给旗标 —— 以前两条都写死成 self，现在按 self_sign 字段走。
   local -a genv=( SRV_ROOT="$ROOT" CONF_DIR="$CONFIGD_DIR" OUT_DIR="$ROOT/out"
-                  ALL_PORT_RANGE="$env_range" ALL_CERT_MODE=self
+                  ALL_PORT_RANGE="$env_range" ALL_CERT_MODE="$cert_mode"
                   NO_SHARE="${NO_SHARE:-1}" CDN_DOMAIN="$cdn_dom" )
   [[ -n "$gate" ]] && genv+=("$gate")
   # 两个注入点（all.sh 里同名变量的说明是关键: 区间不碰 iptables、enc 的两半
@@ -1697,13 +2013,19 @@ cmd_server_node_create() {
 
   local usedf; usedf="$(mktemp)"
   # used_defaults 的判据与本函数实际替用户做的决定同源，不另立默认值表：
-  #   port   没给 → all.sh 从空闲端口里挑
-  #   enc    没给（且协议是 vless 才有这个字段）
-  #   domain 没给 → SNI 由 all.sh 自签链路自己生成
+  #   port      没给 → all.sh 从空闲端口里挑
+  #   enc       没给（且协议是 vless 才有这个字段）
+  #   domain    没给 → SNI 由 all.sh 自签链路自己生成
+  #   dest      没给（也没被 --domain 顶上）→ all.sh 每次从域名池现取 + 实测
+  #   fp        没给 → all.sh 用 CLIENT_FP 默认 chrome
+  #   self_sign 没给 → true（tls==2 的 CDN 档位恒 real，不算"用户默认"）
   {
     [[ -z "$port" ]] && printf 'port\n'
     [[ "$ltype" == "vless" && $enc_set -eq 0 ]] && printf 'enc\n'
     [[ -z "$domain" ]] && printf 'domain\n'
+    [[ " $field_keys " == *" dest "* && -z "$dest_eff" ]] && printf 'dest\n'
+    [[ " $field_keys " == *" fp "* && -z "$fp_eff" ]] && printf 'fp\n'
+    [[ " $field_keys " == *" self_sign "* && $self_sign_set -eq 0 ]] && printf 'self_sign\n'
   } > "$usedf"
 
   local overf; overf="$(mktemp)"
@@ -1714,14 +2036,26 @@ cmd_server_node_create() {
                        "${port:-}" "$listen_range" "${enc_want}" "$enc_method" \
                        "$enc_dec" "$enc_enc" "$SRV_CONF_DIR/config.yaml" \
                        "$vf" "$usedf" "$overf" "${proto_alias:-}" \
-                       "${p_enc:-}" <<'PY'
-import json, sys
+                       "${p_enc:-}" "${dest_eff:-}" "${fp_eff:-}" \
+                       "$self_sign_eff" "$ROOT/conf/certs" "$field_keys" <<'PY'
+import json, os, sys
 
 (frag, created, proto_gen, ltype, req_port, listen_range, enc_want, enc_method,
  dec_expected, enc_expected, merged_path, client_list, usedf, overf,
- proto_alias, p_enc) = sys.argv[1:17]
+ proto_alias, p_enc, dest_expected, fp_expected, self_sign_expected,
+ certs_dir, field_keys) = sys.argv[1:22]
 
 enc_want = enc_want == "1"
+self_sign_expected = self_sign_expected == "1"
+# 字段适用性（唯一真源 = kctl 的 _m_node_field_keys，schema/参数层用的是同一份）：
+# 不在 keys 里的字段一律**不校验**（不做假检查），在 keys 里的必须逐条验到。
+keys = [k for k in field_keys.split() if k]
+if "dest" not in keys:
+    dest_expected = ""
+if "fp" not in keys:
+    fp_expected = ""
+if "self_sign" not in keys:
+    self_sign_expected = None
 
 
 def read_lines(path):
@@ -1756,19 +2090,38 @@ def load_yaml(path):
 
 
 def listener_from_fragment(path):
-    """从片段里取第一个 listener 的 (name, port, decryption)。
+    """从片段里取第一个 listener 的 (name, port, decryption, extra)。
 
-    优先用 YAML 解析；PyYAML 缺失/解析失败时退回逐行提取（port / decryption
-    都是单行标量，正则不会误伤）。**两条路径读的都是落盘文件本身**。
+    extra 是 R5-M 新字段的落点：reality_dest / reality_server_names /
+    certificate（自签判据用）。优先用 YAML 解析；PyYAML 缺失/解析失败时退回
+    逐行提取。**两条路径读的都是落盘文件本身**，不是生成器的入参。
     """
     doc = load_yaml(path)
     if isinstance(doc, dict):
         ls = doc.get("listeners") or []
         if ls and isinstance(ls, list) and isinstance(ls[0], dict):
             one = ls[0]
-            return (one.get("name"), one.get("port"), one.get("decryption"))
+            rc = one.get("reality-config")
+            if not isinstance(rc, dict):
+                rc = one.get("reality-opts")
+            if not isinstance(rc, dict):
+                rc = {}
+            names = rc.get("server-names")
+            if not isinstance(names, list):
+                names = []
+            extra = {
+                "reality_dest": rc.get("dest"),
+                "reality_server_names": names,
+                "certificate": one.get("certificate"),
+                "private_key_present": bool(one.get("private-key")),
+            }
+            return (one.get("name"), one.get("port"), one.get("decryption"),
+                    extra)
     import re
     name = port = dec = None
+    cert = rdest = None
+    dash = []
+    in_names = False
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if name is None:
@@ -1783,11 +2136,30 @@ def listener_from_fragment(path):
                 m = re.match(r'^\s*decryption:\s*(.+?)\s*$', line)
                 if m:
                     dec = scalar(m.group(1))
-    return (name, port, dec)
+            if cert is None:
+                m = re.match(r'^\s*certificate:\s*(.+?)\s*$', line)
+                if m:
+                    cert = scalar(m.group(1))
+            if rdest is None:
+                m = re.match(r'^\s*dest:\s*(.+?)\s*$', line)
+                if m:
+                    rdest = scalar(m.group(1))
+            if re.match(r'^\s*server-names:\s*$', line):
+                in_names = True
+                continue
+            if in_names:
+                m = re.match(r'^\s*-\s+([^\s:#]+)\s*$', line)
+                if m:
+                    dash.append(m.group(1))
+                elif line.strip():
+                    in_names = False
+    return (name, port, dec,
+            {"reality_dest": rdest, "reality_server_names": dash,
+             "certificate": cert, "private_key_present": False})
 
 
 def proxies_from(path):
-    """客户端产物里的 proxies（name/port/encryption）。"""
+    """客户端产物里的 proxies（name/port/encryption/sni/client-fingerprint/…）。"""
     doc = load_yaml(path)
     if isinstance(doc, dict) and isinstance(doc.get("proxies"), list):
         return [p for p in doc["proxies"] if isinstance(p, dict)]
@@ -1803,12 +2175,40 @@ def proxies_from(path):
                 continue
             if cur is None:
                 continue
-            m = re.match(r'^\s*(port|encryption):\s*(.+?)\s*$', line)
+            m = re.match(r'^\s*(port|encryption|sni|client-fingerprint|'
+                         r'skip-cert-verify|tls):\s*(.+?)\s*$', line)
             if m:
                 cur[m.group(1)] = scalar(m.group(2))
     if cur:
         out.append(cur)
     return out
+
+
+def cert_is_self_signed(crt):
+    """真判据：自签 ⇔ 证书的 issuer DN == subject DN。
+
+    现场用 openssl 读**落盘的那张证书**（本项目每一处证书校验都调 openssl，
+    装了服务端就一定有它）。读不到返回 None —— 此时**不假装验过**，
+    由调用方把降级事实写进回执。
+    """
+    import shutil, subprocess
+    if not crt or not os.path.isfile(crt):
+        return None
+    if not shutil.which("openssl"):
+        return None
+    try:
+        out = subprocess.run(["openssl", "x509", "-noout", "-issuer", "-subject",
+                              "-in", crt],
+                             capture_output=True, text=True, timeout=20)
+    except Exception:                                        # noqa: BLE001
+        return None
+    if out.returncode != 0:
+        return None
+    iss = [l.strip() for l in out.stdout.splitlines() if l.strip().startswith("issuer=")]
+    sub = [l.strip() for l in out.stdout.splitlines() if l.strip().startswith("subject=")]
+    if not iss or not sub:
+        return None
+    return iss[0].split("=", 1)[1].strip() == sub[0].split("=", 1)[1].strip()
 
 
 def merged_listener(name):
@@ -1826,7 +2226,7 @@ ver = {}
 
 # ---- ① 片段 ----
 try:
-    fname, fport, fdec = listener_from_fragment(frag)
+    fname, fport, fdec, fextra = listener_from_fragment(frag)
 except OSError as e:
     print(json.dumps({"ok": False, "why": "片段读不到: %s" % e}, ensure_ascii=False))
     raise SystemExit(1)
@@ -1863,17 +2263,81 @@ if enc_want:
 elif fdec:
     errors.append("没要 enc，但片段里出现了 `decryption:`（不该写的东西写进去了）")
 
+# ---- dest：REALITY 握手目标（片段侧）--------------------------------
+# 生成器写的是 `reality-config: dest: <域名>:443` + `server-names: [<域名>]`
+# （all.sh 的 g_reality / g_vless_grpc_reality / g_vless_xhttp_reality 与
+# render_reality_config 都是这个形状）。--dest 被忽略时这里必炸。
+if dest_expected:
+    want_dest = dest_expected + ":443"
+    fdest = fextra.get("reality_dest")
+    if not fdest:
+        errors.append("dest=%s 但片段里没有 reality-config.dest —— REALITY 目标"
+                      "没落盘（档位没有 reality 段，或 --dest 被忽略）"
+                      % dest_expected)
+    elif str(fdest).rstrip() != want_dest:
+        errors.append("片段里的 reality-config.dest 是 %r，期望 %r"
+                      % (fdest, want_dest))
+    sn = [str(x) for x in (fextra.get("reality_server_names") or [])]
+    if dest_expected not in sn:
+        errors.append("片段里的 reality-config.server-names 不含 %r（实际: %s）"
+                      % (dest_expected, ", ".join(sn) or "空"))
+    ver["dest"] = {"expected": dest_expected, "fragment_dest": fdest,
+                   "server_names": sn}
+
+# ---- self_sign：片段里的 certificate 必须与要求的那档一致 -----------
+# 自签 ⇔ issuer == subject（cert_is_self_signed 现场 openssl 读落盘证书）。
+# 这一条是 mihomo 最容易假成功的地方：证书路径写错、写了别人家的证书、
+# 或者 self_sign=false 却偷偷用了自签，`mihomo -t` 全都照过。
+fcert = fextra.get("certificate")
+ss_actual = None
+ss_how = None
+if self_sign_expected is True:
+    if not fcert:
+        errors.append("self_sign=true 但片段里没有 certificate: —— 证书没落盘")
+    else:
+        ss_actual = cert_is_self_signed(str(fcert))
+        ss_how = "openssl issuer==subject"
+        if ss_actual is None:
+            # openssl 不可用/证书读不了：既不当成"验过"，也不判失败，
+            # 但必须在回执里留下"这条没验成"的痕迹。
+            ss_how = "未验成（openssl 不可用或证书读不了）"
+        elif not ss_actual:
+            errors.append("self_sign=true 但片段用的证书 %r 不是自签"
+                          "（issuer != subject）—— 请求的那档没生效" % fcert)
+elif self_sign_expected is False:
+    if not fcert:
+        errors.append("self_sign=false 但片段里没有 certificate: —— 该档位必须"
+                      "靠真证书（没写等于没生效）")
+    else:
+        ss_actual = cert_is_self_signed(str(fcert))
+        ss_how = "openssl issuer==subject"
+        if ss_actual is None:
+            ss_how = "未验成（openssl 不可用或证书读不了）"
+        elif ss_actual:
+            errors.append("self_sign=false 但片段用的证书 %r 是自签 —— 明确要求"
+                          "只用真证书却写进了自签" % fcert)
+if self_sign_expected is not None:
+    ver["self_sign"] = {"expected": self_sign_expected, "certificate": fcert,
+                        "is_self_signed": ss_actual, "how": ss_how}
+
 # ---- ② 客户端产物 ----
+# ★ 这里只挑**非敏感**的几个键放进回执（verified.client 会出现在 JSON 里）：
+#   uuid / password / 私钥一律不进 —— 那正是 node export 的凭据守卫在防的事。
+SAFE_KEYS = ("sni", "client-fingerprint", "skip-cert-verify", "tls",
+             "servername", "network")
 clients = read_lines(client_list)
 cl = []
 for path in clients:
     try:
         for p in proxies_from(path):
+            one = {"config": path, "name": p.get("name"), "port": p.get("port")}
+            for k in SAFE_KEYS:
+                if k in p:
+                    one[k] = p.get(k)
             if ltype == "vless" and enc_want:
                 got = p.get("encryption")
-                cl.append({"config": path, "name": p.get("name"),
-                           "port": p.get("port"),
-                           "encryption_present": bool(got)})
+                one["encryption_present"] = bool(got)
+                cl.append(one)
                 if not got:
                     errors.append("客户端产物 %s 里没有 `encryption:` —— 两半不成对"
                                   % path)
@@ -1881,12 +2345,62 @@ for path in clients:
                     errors.append("客户端产物 %s 的 encryption 与内核 generate 出来的"
                                   "那半不一致" % path)
             else:
-                cl.append({"config": path, "name": p.get("name"),
-                           "port": p.get("port")})
+                cl.append(one)
     except OSError as e:
         errors.append("客户端产物读不到 %s: %s" % (path, e))
 if enc_want and not cl:
     errors.append("没找到本次新建的客户端产物 —— 无法证明 encryption 成对落盘")
+
+# ---- fp / dest / self_sign 在客户端产物里的落点 ---------------------
+# 客户端产物是**独立文件**，服务端片段对了不代表它对了（生成器是两次 cat）。
+# 每个新字段都要单独验：fp → client-fingerprint；dest → sni；
+# self_sign → skip-cert-verify（all.sh:2627-2629 按 CERT_IS_SELF 写 true/false）。
+if fp_expected or dest_expected or self_sign_expected is not None:
+    if not cl:
+        for what in [w for w in
+                     ("fp" if fp_expected else None,
+                      "dest" if dest_expected else None,
+                      "self_sign" if self_sign_expected is not None else None)
+                     if w]:
+            errors.append("没找到本次新建的客户端产物 —— 无法证明 %s 落盘" % what)
+    for c in cl:
+        path = c.get("config")
+        # fp：客户端 hello 的 uTLS 指纹
+        if fp_expected:
+            got_fp = c.get("client-fingerprint")
+            c["client_fingerprint"] = got_fp
+            if not got_fp:
+                errors.append("客户端产物 %s 里没有 client-fingerprint —— fp 没落盘"
+                              "（内核遇到不认识的指纹只会静默降级）" % path)
+            elif str(got_fp) != fp_expected:
+                errors.append("客户端产物 %s 的 client-fingerprint 是 %r，期望 %r"
+                              % (path, got_fp, fp_expected))
+        # dest：客户端侧 REALITY 目标落在 **servername**（vless 系）或 sni。
+        # mihomo 的 vless outbound 只认 servername（adapter/outbound/vless.go:89），
+        # 写 sni 会被**静默丢弃** —— 所以不能只认 sni，也不能只认 servername：
+        # 两个都看，取实际写了的那个，再逐字比对。（all.sh 的 reality 系客户端
+        # 产物写的就是 servername；hysteria2/tuic 才写 sni。）
+        if dest_expected:
+            key_used = "servername" if c.get("servername") is not None else "sni"
+            got_sni = c.get(key_used)
+            c["client_servername_key"] = key_used
+            c["client_servername"] = got_sni
+            if str(got_sni or "") != dest_expected:
+                errors.append("客户端产物 %s 的 %s 是 %r，期望 %r（dest 没同步到"
+                              "客户端）" % (path, key_used, got_sni, dest_expected))
+        # self_sign：自签时必须 skip-cert-verify: true
+        if self_sign_expected is not None:
+            skip = c.get("skip-cert-verify")
+            c["skip_cert_verify"] = skip
+            skip_true = str(skip).strip().lower() in ("true", "1", "yes")
+            if self_sign_expected and not skip_true:
+                errors.append("客户端产物 %s 的 skip-cert-verify 是 %r，但请求的是"
+                              "self_sign=true（自签必须让客户端跳过校验；片段证书 %r）"
+                              % (path, skip, fcert))
+            if (self_sign_expected is False) and skip_true:
+                errors.append("客户端产物 %s 的 skip-cert-verify 是 true，但要求"
+                              "只用真证书 —— all.sh 挑到的证书（%r）没被当成可信证书"
+                              % (path, fcert))
 ver["client"] = cl
 
 # ---- ③ merge 的产物 ----
@@ -1903,6 +2417,30 @@ else:
         errors.append("合并后的 port 是 %r，片段里是 %r" % (mport, fport))
     if enc_want and str(mdec or "") != dec_expected:
         errors.append("合并后的 decryption 与片段/内核产物不一致")
+    # dest / certificate：merge.py 是**按键深合并**的，字段漏合并时片段有、
+    # config.yaml 没有 —— 这种"半合并"只有回读合并产物才看得见。
+    if dest_expected:
+        mrc = ml.get("reality-config") if isinstance(ml, dict) else None
+        mdest = (mrc or {}).get("dest") if isinstance(mrc, dict) else None
+        ver["merged"]["reality_dest"] = mdest
+        if str(mdest or "").rstrip() != dest_expected + ":443":
+            errors.append("合并后的 reality-config.dest 是 %r，期望 %r"
+                          % (mdest, dest_expected + ":443"))
+    if self_sign_expected is not None:
+        mcert = ml.get("certificate") if isinstance(ml, dict) else None
+        ver["merged"]["certificate"] = mcert
+        # 路径可能被 merge/落位改写成另一种写法（绝对/相对），所以先比原文，
+        # 原文不同但**同一张证书**（basename 相同）只记一条 note，不算失败；
+        # 连 basename 都对不上才是"证书没合并进去 / 合并错了"。
+        if str(mcert or "") != str(fcert or ""):
+            same_file = (os.path.basename(str(mcert or "")) ==
+                         os.path.basename(str(fcert or "")) and
+                         os.path.basename(str(fcert or "")) != "")
+            if same_file:
+                ver["merged"]["certificate_path_differs"] = True
+            else:
+                errors.append("合并后的 certificate 是 %r，片段里是 %r"
+                              "（证书没合并进去）" % (mcert, fcert))
 
 ver["errors"] = errors
 ver["ok"] = not errors
@@ -1918,6 +2456,14 @@ if ltype == "vless":
         eff["enc_method"] = enc_method
         eff["decryption_present"] = bool(fdec)
         eff["encryption_present"] = bool(cl) and all(c.get("encryption_present") for c in cl)
+# 新字段的**真值**（不是入参）：调用方要看到"到底写进去的是什么"。
+if "dest" in keys:
+    eff["dest"] = fextra.get("reality_dest") or None
+if "fp" in keys:
+    eff["fp"] = (cl[0].get("client-fingerprint") if cl else None)
+if "self_sign" in keys:
+    eff["self_sign"] = ss_actual if self_sign_expected is not None else None
+    eff["self_sign_verified"] = ss_how
 
 data = {
     "kernel": "mihomo",

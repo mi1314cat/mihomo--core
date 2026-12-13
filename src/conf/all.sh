@@ -305,10 +305,10 @@ PORT_RANGE_END=24999
 PORT_CURSOR=20000
 
 ask_port_range() {
-    # ③ 步骤风格, 与 ①② 一致。把"为什么要问"写出来:
+    # ⑤ 步骤风格, 与前面 ①②③④ 一致。把"为什么要问"写出来:
     # 用户挑区间是为了避开自己在用的段位; 留空则由脚本随机挑一段。
     printf '\n' >&2
-    printf "  ${BOLD}③ 端口区间${RESET} ${DIM}—— 每个节点一个端口, 自动顺延不冲突${RESET}\n" >&2
+    printf "  ${BOLD}⑤ 端口区间${RESET} ${DIM}—— 每个节点一个端口, 自动顺延不冲突${RESET}\n" >&2
     printf "     ${DIM}起止: 20000-25000    只给起点: 30000 (到 39999)${RESET}\n" >&2
     printf "     ${DIM}留空 = 随机挑一段 5000 宽的区间 (推荐, 多机多批不易撞车)${RESET}\n" >&2
     printf "     ${DIM}区间用完不会失败, 会自动回落到随机空闲端口${RESET}\n" >&2
@@ -351,6 +351,47 @@ ask_port_range() {
     printf "     ${GREEN}[OK]${RESET} 端口区间: %s - %s ${DIM}(%d 个, 每个节点一个)${RESET}\n" \
         "$PORT_RANGE_START" "$PORT_RANGE_END" \
         "$(( PORT_RANGE_END - PORT_RANGE_START + 1 ))" >&2
+}
+
+# =============================================================
+# 交互项 · 客户端指纹 (client-fingerprint)  —— R5-M
+#
+# 为什么要有这一问: `--fp <名字>` 从 R2 起就存在, 但**只有命令行入口**,
+# 交互式跑批的人没有地方选。而 PCC 面板上 fp 是一个正常字段 —— 不补这一问,
+# 就是用户最讨厌的"Web 能选、终端不能选"两套。
+#
+# 取值只从 M_FP_VALUES 读（同一个文件里的唯一真源, 与 valid_fp 同一份）,
+# 不在这里列第二份名单。非交互（--quick / 非 TTY）一律不问, 行为与改动前一致。
+# =============================================================
+ask_client_fp() {
+    [[ -t 0 && "${QUICK:-0}" != "1" ]] || return 0
+    local v kv i=0
+    local -a ks=()
+    for v in $M_FP_VALUES; do ks+=("$v"); done
+    printf '\n' >&2
+    printf "  ${BOLD}③ 客户端指纹${RESET} ${DIM}—— 客户端 ClientHello 的 uTLS 指纹${RESET}\n" >&2
+    printf "     ${DIM}写客户端产物的 client-fingerprint; 内核遇到不认识的值只 warn 不报错${RESET}\n" >&2
+    for v in "${ks[@]}"; do
+        i=$(( i + 1 ))
+        if [[ "$v" == "$CLIENT_FP" ]]; then
+            printf "       ${CYAN}%d${RESET}) %-8s ${GREEN}← 当前${RESET}\n" "$i" "$v" >&2
+        else
+            printf "       ${CYAN}%d${RESET}) %s\n" "$i" "$v" >&2
+        fi
+    done
+    printf "     ${CYAN}选哪个${RESET} ${DIM}[回车=%s]:${RESET} " "$CLIENT_FP" >&2
+    kv=""; read -r kv || kv=""
+    kv="$(printf '%s' "$kv" | tr -d '[:space:]')"
+    [[ -n "$kv" ]] || return 0
+    if [[ "$kv" =~ ^[0-9]+$ ]] && (( kv >= 1 && kv <= ${#ks[@]} )); then
+        CLIENT_FP="${ks[$(( kv - 1 ))]}"
+    elif valid_fp "$kv"; then
+        CLIENT_FP="$kv"
+    else
+        print_warn "不支持的 client-fingerprint「$kv」, 保持 $CLIENT_FP (可用: $M_FP_VALUES)" >&2
+        return 0
+    fi
+    printf "     ${GREEN}[OK]${RESET} client-fingerprint: %s\n" "$CLIENT_FP" >&2
 }
 
 # 区间耗尽时的回落: 在 10000-60000 随机找一个没被占用的。
@@ -1700,6 +1741,12 @@ proxies:
     udp: true
     skip-cert-verify: $CERT_SKIP_VERIFY
     servername: $SNI
+    # uTLS ClientHello 伪装（R5-M 补）。此前**只有**这条档位的客户端产物不写
+    # 这一行, 于是 `--fp` 对 vless-ws 完全没有落点 —— 面板上 fp 改来改去,
+    # kctl 回读客户端产物时发现 client-fingerprint 根本不存在。
+    # 其它 vless 档位（xhttp / cdn / reality）的客户端产物都写同一行、同一个
+    # 变量（$CLIENT_FP）；补上之后 "fp 适用于 listener 类型 vless" 才是一句真话。
+    client-fingerprint: $CLIENT_FP
     ws-opts:
       path: $path
 EOF
@@ -2170,7 +2217,7 @@ printf "╚═══════════════════════
 # 先把"将要问什么"讲清楚 —— 对齐 SB batch.sh 的做法:
 #     echo -e "${CYAN}交互项: 对外地址 → 证书方案 → 端口范围 → CDN → 服务器标识.${RESET}"
 # 用户最怕的是"不知道还要问几项、不知道什么时候结束"。先给全貌, 再逐项问。
-printf "  ${CYAN}将要问的: 证书 → 对外地址 → 端口区间${RESET}\n" >&2
+printf "  ${CYAN}将要问的: REALITY dest → 证书 → 客户端指纹 → 对外地址 → 端口区间${RESET}\n" >&2
 printf "  ${DIM}其余沿用各协议默认值; 端口冲突或生成失败会自动清理, 收尾统一校验 + 热重载${RESET}\n" >&2
 
 # 所有函数已定义后再校验 --only, 否则 bash 会在定义前调用
@@ -2235,6 +2282,60 @@ resolve_batch_dest() {
     print_warn "域名池不可用且没有历史值, 退回本地名单首项: $dest_server"
     return 0
 }
+
+# 本批**选中**的档位里, 哪些 gen 行的 reality 列 == 1（现读 gen 表, 不手抄名单）。
+# 用于决定要不要问 REALITY dest —— 一批里一个 REALITY 档位都没有时, 这一问
+# 纯属噪音。ONLY 为空（= 全协议）时按"有"处理。
+_m_selected_reality_ids() {  # $1=all.sh 路径（缺省=本文件；测试可注入）
+    python3 - "${1:-${BASH_SOURCE[0]}}" "${ONLY:-}" <<'PY'
+import re, sys
+path, only = sys.argv[1:3]
+want = [t for t in only.replace(" ", ",").split(",") if t]
+pat = re.compile(r'^\s*gen\s+(\S+)\s+"[^"]*"\s+(\d+)\s+(\d+)')
+out = []
+with open(path, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        m = pat.match(line)
+        if m and m.group(2) == "1" and (not want or m.group(1) in want):
+            out.append(m.group(1))
+print(" ".join(out))
+PY
+}
+
+# =============================================================
+# 交互项 · REALITY 握手目标 (dest)  —— R5-M
+#
+# 为什么要有这一问: `--dest <域名>` 一直是**只有命令行**才有的入口, 交互式跑
+# 批的人没有地方钉 dest。而 dest 是 REALITY 能不能握上手的关键（池里的域名
+# 实测失败就整批换域名）。这一问设的变量与命令行/面板完全同一个：
+# ALL_REALITY_DEST —— 之后 resolve_batch_dest 一条路走到底, 不是第二套逻辑。
+#
+# 优先级: 已显式给了 --dest / ALL_REALITY_DEST 时**不再问**（显式参数赢）。
+# 非交互（--quick / 非 TTY）不问, 行为与改动前逐字一致。
+# =============================================================
+ask_reality_dest() {
+    [[ -t 0 && "${QUICK:-0}" != "1" ]] || return 0
+    [[ -z "${ALL_REALITY_DEST:-}" ]] || return 0
+    local rel v
+    rel="$(_m_selected_reality_ids 2>/dev/null)" || rel=""
+    [[ -n "$rel" ]] || return 0
+    printf '\n' >&2
+    printf "  ${BOLD}① REALITY 握手目标${RESET} ${DIM}—— 只有 REALITY 档位用它${RESET}\n" >&2
+    printf "     ${DIM}本批 REALITY 档位: %s${RESET}\n" "$rel" >&2
+    printf "     ${DIM}留空 = 每次从域名池现取 + 实测握手 (推荐)${RESET}\n" >&2
+    printf "     ${CYAN}钉死一个 dest 域名${RESET} ${DIM}[回车=现取]:${RESET} " >&2
+    v=""; read -r v || v=""
+    v="$(printf '%s' "$v" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    [[ -n "$v" ]] || return 0
+    if [[ ! "$v" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9.-]*[a-z0-9])?)+$ ]]; then
+        print_warn "「$v」不像域名, 忽略这次输入, 改为从域名池现取" >&2
+        return 0
+    fi
+    ALL_REALITY_DEST="$v"
+    printf "     ${GREEN}[OK]${RESET} dest 已钉死: %s ${DIM}(= --dest / 面板的 dest 字段)${RESET}\n" \
+        "$v" >&2
+}
+ask_reality_dest
 resolve_batch_dest || exit 1
 
 # 批量生成前对 dest 再做一次防呆。批量的特点是"一次生成一堆", 一旦 dest 是坏的,
@@ -2242,13 +2343,13 @@ resolve_batch_dest || exit 1
 # M_REALITY_SKIP_PROBE=1 可跳过 (给确定 dest 可用的自动化场景省 5 秒)。
 m_reality_dest_check "${dest_server:-}" 2>/dev/null || true
 
-# ---------- ① 证书 ----------
+# ---------- ② 证书 ----------
 #
-# 呈现对齐 SB: 用 ①②③ 标步骤, 每步**说清这一问是干什么的**, 并直接给出结论
+# 呈现对齐 SB: 用 ①②③④⑤ 标步骤（顺序 = 实际提问顺序）, 每步**说清这一问是干什么的**, 并直接给出结论
 # (✅ 用什么 / — 没有), 而不是把"没有证书"打成 [Warn] 让人以为出错了。
 # "没有证书"是**正常状态**, 它的后果是"跳过一部分协议", 不是失败。
 printf '\n' >&2
-printf "  ${BOLD}① 证书${RESET} ${DIM}—— 需要 TLS 的协议用它${RESET}\n" >&2
+printf "  ${BOLD}② 证书${RESET} ${DIM}—— 需要 TLS 的协议用它${RESET}\n" >&2
 
 CRT=""; KEY=""; SNI=""
 if [[ "$USE_TLS" == "0" ]]; then
@@ -2529,9 +2630,14 @@ if [[ "${CERT_IS_SELF:-0}" != "1" ]]; then
     printf "     ${GREEN}[OK]${RESET} 证书受信任, 客户端将校验证书 ${DIM}(skip-cert-verify=false)${RESET}\n" >&2
 fi
 
-# ---------- ② 对外地址 ----------
+# ---------- ③ 客户端指纹 ----------
+# 选完证书再问指纹：两者都是"影响所有协议的公共参数", 放一起符合直觉。
+# 非交互场景不问（--quick / 非 TTY）, CLIENT_FP 保持环境变量或默认 chrome。
+ask_client_fp
+
+# ---------- ④ 对外地址 ----------
 printf '\n' >&2
-printf "  ${BOLD}② 对外地址${RESET} ${DIM}—— 客户端配置里写的就是这个${RESET}\n" >&2
+printf "  ${BOLD}④ 对外地址${RESET} ${DIM}—— 客户端配置里写的就是这个${RESET}\n" >&2
 # "无需选择" 写法: 一个本来要问、但答案唯一的问题, 直接变成**告知**。
 # 既省一次交互, 又让用户知道"这事脚本想过了, 不是忘了问"。
 printf "     ${GREEN}[OK]${RESET} 服务端监听: 0.0.0.0 ${DIM}(全部网卡, 无需选择)${RESET}\n" >&2
