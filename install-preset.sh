@@ -11,6 +11,7 @@
 #                     [--tag-prefix S] [--tier loopback|public] [--count N]
 #                     [--cdn off|argo|nginx] [--on-exist reuse|recreate]
 #                     [--cdn-remove SLUG]
+#                     [--profile NAME [--include-internal] | --list-profiles]
 #                     [--dry-run] [--json] [--force] [-h|--help]
 #
 # 优先级：命令行参数 > -f FILE > presets/defaults.conf > 脚本内建默认
@@ -34,6 +35,22 @@
 #   `kctl server node schema --proto vless --json` 读回 `.data.gen`（= vless-ws），
 #   再拿这个档位名去 create（回执里的 proto_alias 就是它）。
 #   回执：data.nodes[].proto 给**协议名**，data.nodes[].profile 给**档位名**。
+#
+# 关于 `--profile`（契约 §10：一次装**一整套组合**，不是一次一个档位）:
+#   --profile recommended        按 presets/profiles.conf 的组合逐档安装（默认档）
+#   --profile minimal|full|MINE  两个内置档 + full + 用户自己加的自定义档
+#   --list-profiles              列出所有 profile 及其组合（协议名 + 档位名并排）
+#   --include-internal           把 PROFILE_INTERNAL（socks/http 这类内部档）也并进来
+#
+#   · 与 --preset / --proto **互斥**：同时给 → 退出码 2。一个是"装一整套"，
+#     一个是"装一个档位"，混着给没法说清要哪个（契约 §10.1 最后一句）。
+#   · 组合清单的唯一真源是 presets/profiles.conf —— 本脚本只读它，
+#     不在代码里内建第二份（两份真源必然互相漂，那是本项目 10+ 次事故的形状）。
+#   · 逐档**串行**，逐节点 ok/err；某档在本机装不了（缺真证书 / 内核不支持该协议）
+#     → 进 data.skipped[]（带原因），**不整单失败**（契约 §10.1：
+#     "退出码 0 但 data.skipped[]>0"）。别的错（端口冲突/超时/参数错）照常非 0。
+#   · 组合里的 @loopback / @public 后缀 = 该档的建议监听形态（见 profiles.conf 头注）；
+#     用户显式给了 --tier（或 -f 里写了 TIER）时以用户为准，后缀不生效。
 #
 # 关于 tier=loopback（mihomo 的真实情况，别被注释骗了）:
 #   all.sh 的生成器把 `listen: "0.0.0.0"` 写死在模板里（19 处），**没有任何
@@ -96,6 +113,16 @@ P_NG_HTTP=""
 P_NG_APPLIED="false"
 P_NG_REASON=""
 P_LISTEN_PATCHED="0"
+# ---- --profile（契约 §10）：一次装一整套组合 ----
+P_PROFILE_SET=""          # 选中的 profile 名（minimal / recommended / full / 自定义）
+P_INCLUDE_INTERNAL=0      # --include-internal：把 PROFILE_INTERNAL 并进来
+CLI_LIST_PROFILES=0       # --list-profiles：只列组合，什么都不装
+PROFILE_MEMBERS=()        # 展开后的成员（档位名，可能带 @public/@loopback 后缀）
+TIER_EXPLICIT=0           # 用户**显式**给了 tier（命令行或 -f）→ 成员后缀不生效
+PROFILES_FILE=""          # 组合清单真源路径（presets/profiles.conf）
+PCC_SKIP_WHY=""           # 最近一次"本机装不了"的原因（进 skipped[]）
+declare -A PROFILE_DEF=() # PROFILE_<名字> / PROFILE_<名字>_DESC → 值
+PROFILE_DEF_ORDER=()      # 定义顺序（--list-profiles 按它输出，不按 hash 顺序）
 PROFILE_KIND="tcp"
 P_TAGBASE="pcc"
 P_TABLE=""
@@ -145,12 +172,16 @@ pcc_err()  { printf 'ERROR: %s\n' "$*" >&2; }
 pcc_say()  { [[ "$JSON" == "1" ]] && return 0; printf '%s\n' "$*"; }
 
 pcc_usage() {
-    sed -n '2,90p' "${BASH_SOURCE[0]:-$0}" | sed 's/^#\s\?//'
+    # 只打文件头那段**连续注释**。原来写死 `sed -n '2,90p'`，头部一加行就会把
+    # 后面的代码行（`set -uo pipefail`、`P_SELFSIGN=""` …）一起当用法打出来
+    # （--help 输出里真的能看到那些行）。改成"遇到第一行非注释就停"。
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]:-$0}"
 }
 
 # 临时件（回执用的 TSV）。trap 里删，任何退出路径都不留垃圾。
 NODE_TSV="$(mktemp)"
 WARN_TSV="$(mktemp)"
+SKIP_TSV="$(mktemp)"    # 契约 §10.2 的 skipped[]：只收"本机装不了"的档位
 NODE_CTX="$(mktemp)"
 PCC_ERRF="$(mktemp)"
 # pcc_json_get 的 python 程序**必须落在文件里**，不能写成 `python3 - <<'PY'`：
@@ -188,7 +219,7 @@ elif isinstance(d, dict):
 else:
     print(d)
 JGET_PY
-cleanup_tmp() { rm -f "$NODE_TSV" "$WARN_TSV" "$NODE_CTX" "$PCC_ERRF" "$PCC_JGET" 2>/dev/null; }
+cleanup_tmp() { rm -f "$NODE_TSV" "$WARN_TSV" "$SKIP_TSV" "$NODE_CTX" "$PCC_ERRF" "$PCC_JGET" 2>/dev/null; }
 trap cleanup_tmp EXIT
 
 # =============================================================
@@ -242,7 +273,7 @@ PY
 # 为空才用该层 PRESET。这样 `--preset reality` 能压过默认值文件里的
 # `PROTO=vless`（CLI 层高于文件层），而不是被反压。
 # =============================================================
-PCC_KEYS="PRESET PROTO TIER PORT DOMAIN TAG_PREFIX COUNT CDN_MODE ON_EXIST \
+PCC_KEYS="PRESET PROFILE PROTO TIER PORT DOMAIN TAG_PREFIX COUNT CDN_MODE ON_EXIST \
 NGINX_MODE NGINX_CERT NGINX_KEY SELF_SIGN REALITY_DEST CLIENT_FP ENC"
 
 pcc_key_allowed() {
@@ -268,8 +299,15 @@ pcc_load_layer() {  # $1=层(d|f) $2=文件
         if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
             val="${BASH_REMATCH[1]}"
         fi
+        # PROFILE_* 是**组合清单**的键（契约 §10），不是"参数"：它走 pcc_def_set
+        # 的分层覆盖（profiles.conf < defaults.conf < -f），不进默认值 KV 层。
+        # 这样用户能 `-f my.conf` 里加一个 PROFILE_MINE="..."（契约 §10.3 末行）。
+        if [[ "$key" == PROFILE_* ]]; then
+            pcc_def_set "$key" "$val"
+            continue
+        fi
         if ! pcc_key_allowed "$key"; then
-            pcc_warn "忽略未知键 $key（$file:$ln）—— 可用: $PCC_KEYS"
+            pcc_warn "忽略未知键 $key（$file:$ln）—— 可用: $PCC_KEYS（组合清单键另见 PROFILE_*）"
             continue
         fi
         printf -v "V_${layer}_${key}" '%s' "$val"
@@ -289,6 +327,164 @@ pcc_load_env() {
         v="${!k:-}"
         [[ -n "$v" ]] && printf -v "V_e_${k}" '%s' "$v"
     done
+    return 0
+}
+
+# -------------------------------------------------------------
+# 组合清单（presets/profiles.conf，契约 §10）：`--profile` 的成员表真源。
+#
+# 与默认值一样**只解析不 source**。同一个 PROFILE_<名字> 可以在三处定义，
+# 按优先级覆盖：presets/profiles.conf(p) < defaults.conf(d) < -f 文件(f)。
+# 值 = 逗号分隔的**档位名**（src/conf/all.sh 的 gen id），可选 @public/@loopback。
+#
+# 为什么不在脚本里内建一份组合表：契约 §10.1 明确要求组合写在内核仓库里、
+# 由 `--list-profiles` 输出、PCC 只读不写（§10.4）。留在代码里就又变成两份真源。
+# -------------------------------------------------------------
+pcc_def_set() {  # $1=键 $2=值（后写的覆盖先写的 = 高优先级层）
+    local k="$1"
+    [[ "$k" == PROFILE_* ]] || return 0
+    [[ -z "${PROFILE_DEF[$k]+x}" ]] && PROFILE_DEF_ORDER+=("$k")
+    PROFILE_DEF["$k"]="$2"
+    return 0
+}
+
+pcc_load_profiles() {  # $1=文件（不存在就跳过，由调用方决定算不算错）
+    local file="${1:-}" line key val ln=0
+    [[ -n "$file" && -f "$file" ]] || return 0
+    PROFILES_FILE="$file"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ln=$((ln + 1))
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        if [[ ! "$line" =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+            pcc_err "组合清单 $file 第 $ln 行不是 KV：$line"
+            pcc_err "只允许大写变量赋值与注释（契约 §10.1：组合清单是纯 KV）"
+            exit 2
+        fi
+        key="${BASH_REMATCH[1]}"
+        val="${BASH_REMATCH[2]}"
+        if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        fi
+        case "$key" in
+            PROFILE_*) pcc_def_set "$key" "$val" ;;
+            *) pcc_warn "忽略组合清单里的未知键 $key（$file:$ln）—— 只认 PROFILE_*" ;;
+        esac
+    done < "$file"
+    return 0
+}
+
+# 名字 → 键：minimal / MINIMAL / PROFILE_MINIMAL 三种写法都收
+pcc_profile_key() {
+    local n="$1"
+    n="${n#PROFILE_}"
+    n="${n#profile_}"
+    printf 'PROFILE_%s' "$(printf '%s' "$n" | tr 'a-z' 'A-Z')"
+}
+
+pcc_profile_names() {  # stdout=已定义的档名（小写、空格分隔、按定义顺序）
+    local k out=""
+    for k in ${PROFILE_DEF_ORDER[@]+"${PROFILE_DEF_ORDER[@]}"}; do
+        [[ "$k" == *_DESC ]] && continue
+        out="${out}${k#PROFILE_}"$'\n'
+    done
+    printf '%s' "$out" | tr 'A-Z' 'a-z' | awk 'NF{print}' | tr '\n' ' '
+}
+
+pcc_kind_of() {  # $1=档位 → 传输类别（只用来给代码分支/回执归类，不参与生成）
+    case "$1" in
+        *grpc*)  printf 'grpc' ;;
+        *xhttp*) printf 'xhttp' ;;
+        *ws*)    printf 'ws' ;;
+        *)       printf 'tcp' ;;
+    esac
+}
+
+pcc_member_tier() {  # $1=成员（可能带 @public/@loopback）→ 该成员生效的监听档位
+    local m="$1" t=""
+    [[ "$m" == *@* ]] && t="${m##*@}"
+    # 用户**显式**给了 tier（命令行或 -f）→ 一律听用户的，成员后缀不生效。
+    # 没显式：有后缀用后缀，没后缀跟随全局 TIER（defaults.conf / 内建）。
+    (( TIER_EXPLICIT )) && t="$P_TIER"
+    [[ -z "$t" ]] && t="$P_TIER"
+    printf '%s' "$t"
+}
+
+pcc_member_name() {  # $1=成员 → 去掉 @tier 后缀的纯档位名
+    printf '%s' "${1%%@*}"
+}
+
+# 契约 §10.1：把 presets/profiles.conf 里那一行展开成成员数组，并做全部前置校验
+# （名字认不认识、成员写法、--port 冲突、--include-internal）。**动手之前**做完。
+pcc_resolve_profile_members() {
+    local key members tok n=0 IFS2 intern
+    key="$(pcc_profile_key "$P_PROFILE_SET")"
+    members="${PROFILE_DEF[$key]:-}"
+    if [[ -z "$members" ]]; then
+        pcc_err "--profile 不认识这一档：$P_PROFILE_SET"
+        pcc_err "可用: $(pcc_profile_names)"
+        pcc_err "组合真源: ${PROFILES_FILE:-$SELF_DIR/presets/profiles.conf（不存在）}"
+        pcc_fail INVALID_ARGUMENT \
+            "--profile 不认识：$P_PROFILE_SET（可用: $(pcc_profile_names)）" \
+            "{\"field\":\"profile\",\"value\":\"${P_PROFILE_SET//\"/}\"}" 2
+    fi
+    PROFILE_MEMBERS=()
+    local IFS=','
+    for tok in $members; do
+        tok="${tok//[[:space:]]/}"
+        [[ -z "$tok" ]] && continue
+        if [[ ! "$tok" =~ ^[A-Za-z0-9._-]+(@(loopback|public))?$ ]]; then
+            pcc_fail INVALID_ARGUMENT \
+                "profile $P_PROFILE_SET 里的成员写法不合法：$tok（只允许 档位名 或 档位名@loopback|@public）" \
+                "{\"field\":\"profile\",\"member\":\"${tok//\"/}\"}" 2
+        fi
+        PROFILE_MEMBERS+=("$tok")
+    done
+    unset IFS
+    n=${#PROFILE_MEMBERS[@]}
+    (( n == 0 )) && pcc_fail INVALID_ARGUMENT \
+        "profile $P_PROFILE_SET 是空的：${PROFILES_FILE:-profiles.conf} 里那一行没有任何档位" \
+        "{\"field\":\"profile\",\"value\":\"$P_PROFILE_SET\"}" 2
+
+    if (( P_INCLUDE_INTERNAL )); then
+        intern="${PROFILE_DEF[PROFILE_INTERNAL]:-}"
+        if [[ -z "$intern" ]]; then
+            pcc_warn "--include-internal：PROFILE_INTERNAL 是空的（本内核 28 个 gen 档位里没有 socks/http 生成器），等于没加"
+        else
+            local -a extra=()
+            IFS2=","
+            IFS="$IFS2" read -r -a extra <<< "$intern"
+            for tok in ${extra[@]+"${extra[@]}"}; do
+                tok="${tok//[[:space:]]/}"
+                [[ -n "$tok" ]] && PROFILE_MEMBERS+=("$tok")
+            done
+            pcc_log "--include-internal：并入 PROFILE_INTERNAL 的 ${#extra[@]} 个档位"
+        fi
+    fi
+    n=${#PROFILE_MEMBERS[@]}
+
+    # 一套里有多个档位，端口必须由内核逐个分配：--port 在 profile 模式下没有意义
+    if [[ -n "$P_PORT" ]]; then
+        pcc_fail INVALID_ARGUMENT \
+            "--profile 模式不能用 --port/PORT（一套 $P_PROFILE_SET 有 $n 个档位，每个档位的端口由内核自己分配）" \
+            '{"field":"port"}' 2
+    fi
+    if (( P_COUNT > 1 )); then
+        pcc_warn "--profile 模式下 COUNT=$P_COUNT 被忽略：一档一个节点（要多个请对单个档位用 --preset + --count）"
+        P_COUNT=1
+    fi
+    pcc_log "profile $P_PROFILE_SET：$n 个档位（$(pcc_member_name "${PROFILE_MEMBERS[*]}")）"
+    return 0
+}
+
+pcc_skip_reason() {  # $1=kctl code $2=message → 0=这是"本机装不了"，该进 skipped[]
+    local code="${1:-}" msg="${2:-}"
+    PCC_SKIP_WHY=""
+    [[ "$code" == "UNSUPPORTED" ]] || return 1
+    [[ -z "$msg" ]] && msg="kctl 报 UNSUPPORTED 但没给原因"
+    msg="${msg#创建失败：}"
+    [[ ${#msg} -gt 200 ]] && msg="${msg:0:200}…"
+    PCC_SKIP_WHY="$msg"
     return 0
 }
 
@@ -343,6 +539,9 @@ while (( $# )); do
         --cdn)         need_value --cdn "$#" "${2:-}";        printf -v V_c_CDN_MODE '%s' "$2"; shift ;;
         --on-exist)    need_value --on-exist "$#" "${2:-}";   printf -v V_c_ON_EXIST '%s' "$2"; shift ;;
         --cdn-remove)  need_value --cdn-remove "$#" "${2:-}"; CLI_REMOVE_SLUG="$2"; shift ;;
+        --profile)     need_value --profile "$#" "${2:-}";         printf -v V_c_PROFILE '%s' "$2"; shift ;;
+        --list-profiles)   CLI_LIST_PROFILES=1 ;;
+        --include-internal) P_INCLUDE_INTERNAL=1 ;;
         --dry-run)     DRY_RUN=1 ;;
         --json)        JSON=1 ;;
         --force)       CLI_FORCE=1 ;;
@@ -361,6 +560,8 @@ done
 # -------------------------------------------------------------
 pcc_load_env
 DEF_FILE="$SELF_DIR/presets/defaults.conf"
+# 组合清单**最先**加载（最低优先级）：profiles.conf(p) < defaults.conf(d) < -f(f)
+pcc_load_profiles "$SELF_DIR/presets/profiles.conf"
 if [[ -f "$DEF_FILE" ]]; then
     pcc_load_layer d "$DEF_FILE"
 else
@@ -390,7 +591,24 @@ P_DEST="$(pcc_get REALITY_DEST || true)"
 P_FP="$(pcc_get CLIENT_FP || true)"
 P_ENC="$(pcc_get ENC || true)"
 
+# ---- --profile（契约 §10）：CLI > -f > defaults.conf > 内建（内建 = 不装 profile）----
+# TIER_EXPLICIT：用户是否**显式**给了监听档位。显式 → 成员后缀(@public/@loopback)
+# 不生效，一律听用户的；没显式 → 用成员自带的建议形态，没有后缀才落到 TIER。
+TIER_EXPLICIT=0
+[[ -n "${V_c_TIER:-}" || -n "${V_f_TIER:-}" ]] && TIER_EXPLICIT=1
+P_PROFILE_SET="$(pcc_get PROFILE || true)"
+
 bad() { pcc_fail INVALID_ARGUMENT "$1" "{\"field\":\"$2\"}" 2; }
+
+if [[ -n "$P_PROFILE_SET" ]]; then
+    # 契约 §10 / 验收⑬：与单档选择器互斥，同时给 → 退 2（在任何动作之前）
+    if [[ -n "${V_c_PRESET:-}" || -n "${V_c_PROTO:-}" ]]; then
+        pcc_fail INVALID_ARGUMENT \
+            "--profile 与 --preset/--proto 互斥：一个装一整套组合、一个装单个档位，同时给没法确定要哪个" \
+            "{\"field\":\"profile\",\"profile\":\"$P_PROFILE_SET\",\"conflict\":\"preset_or_proto\"}" 2
+    fi
+    pcc_resolve_profile_members
+fi
 
 case "$P_TIER" in loopback|public) ;; *) bad "tier 只能是 loopback|public：$P_TIER" tier ;; esac
 case "$P_CDN" in off|argo|nginx) ;; *) bad "cdn 只能是 off|argo|nginx：$P_CDN" cdn ;; esac
@@ -492,45 +710,200 @@ pcc_proto_of_profile() {  # $1=档位 → 协议名
     return 1
 }
 
+
+# =============================================================
+# 四之二、--list-profiles：只读目录（契约 §10.5 ⑭）
+#
+# PCC 靠它出下拉，并且**不再维护第二份组合表**（契约 §10.4）。所以这里只读
+# profiles.conf + 问 kctl，一个写操作都没有。
+#
+# 协议名怎么来（三层，越往后越退让，**绝不编**）：
+#   ① 协议名→档位 对照表（kctl schema 的 4 条协议：vless/reality/hysteria2/tuic）
+#   ② 对档位本身再问一次 schema 的 listener_type —— vless 系每个档位都问得出来
+#      （cdn-v-ws / xhttp-cdn / xhttp-split … 都是 vless listener）
+#   ③ 都问不出来 → 输出「—」并说明：trojan / vmess / ss / snell / mieru / sudoku /
+#      anytls 这 7 类的字段表 kctl 还没接通，协议名它不导出。装完节点后回执
+#      nodes[].proto 会用 listener type 补上真实值 —— 不在这里编一个假名字。
+# =============================================================
+# 每个档位要问 kctl 一次（协议名 + 证书要求两样都从同一次 schema 回执里取），
+# 一个 kctl 调用约 1 秒、full 有 19 个档位 —— 不缓存的话 --list-profiles 要跑
+# 40 秒以上（实测超时）。缓存键是档位名，跨 profile 复用。
+declare -A TIER_META=()   # 档位 → "协议名|证书要求"
+
+# ★ 结果写进全局 TIER_PROTO / TIER_CERT，**不要**用 $(pcc_tier_meta_for ...) 调用：
+#   命令替换是子 shell，函数里写的缓存会丢；一丢就变成每个档位都重建一次协议名
+#   对照表（4 次 kctl），19 个档位能跑到 60 秒以上（实测踩到）。改成写全局后 ~13 秒。
+pcc_tier_meta_for() {  # $1=档位 → 设 TIER_PROTO（空=不知道）/ TIER_CERT
+    local t="$1" j lt tlsr proto=""
+    if [[ -n "${TIER_META[$t]+x}" ]]; then
+        TIER_PROTO="${TIER_META[$t]%%|*}"
+        TIER_CERT="${TIER_META[$t]##*|}"
+        return 0
+    fi
+    if [[ -z "${P_TABLE:-}" ]]; then P_TABLE="$(pcc_build_proto_table)"; fi
+    # ① 档位正好是某条协议名的默认档位（reality / hysteria2 / tuicv5）→ 用协议名，
+    #    它比 listener_type 更准（reality 的 listener_type 是 vless，会把 REALITY 说成 vless）。
+    proto="$(pcc_proto_of_profile "$t" || true)"
+    j="$(pcc_kctl server node schema --proto "$t" 2>/dev/null || true)"
+    lt="$(printf '%s' "$j" | pcc_json_get data/listener_type || true)"
+    tlsr="$(printf '%s' "$j" | pcc_json_get data/require/tls || true)"
+    [[ -z "$proto" ]] && proto="$lt"
+    case "$tlsr" in
+        0) tlsr=none ;;
+        1) tlsr=self ;;
+        2) tlsr=trusted ;;
+        *) tlsr=unknown ;;
+    esac
+    TIER_META["$t"]="${proto}|${tlsr}"
+    TIER_PROTO="$proto"
+    TIER_CERT="$tlsr"
+    return 0
+}
+
+pcc_proto_for_list() {  # $1=档位 → stdout=协议名（问不出来返回 1，由调用方标「—」）
+    pcc_tier_meta_for "$1"
+    [[ -z "$TIER_PROTO" ]] && return 1
+    printf '%s' "$TIER_PROTO"
+}
+
+pcc_cert_need() {  # $1=档位 → none|self|trusted|unknown（all.sh 的 require-tls 第 4 列）
+    pcc_tier_meta_for "$1"
+    printf '%s' "$TIER_CERT"
+}
+
+pcc_list_profiles() {  # 只读：列所有 profile + 每档的协议名/监听形态/证书要求
+    local k name members tok preset proto n desc lst mrows="" pinned=0
+    if (( ${#PROFILE_DEF_ORDER[@]} == 0 )); then
+        pcc_fail UNSUPPORTED \
+            "找不到组合清单 ${SELF_DIR}/presets/profiles.conf —— --profile 用不了" \
+            "{\"step\":\"list_profiles\",\"file\":\"${SELF_DIR}/presets/profiles.conf\"}" 3
+    fi
+    lst="$(mktemp)"
+    # 先在**主 shell** 里把协议名对照表建好（4 次 kctl）；放进下面的循环里会白跑 N 遍
+    if [[ -z "${P_TABLE:-}" ]]; then P_TABLE="$(pcc_build_proto_table)"; fi
+    for k in ${PROFILE_DEF_ORDER[@]+"${PROFILE_DEF_ORDER[@]}"}; do
+        [[ "$k" == *_DESC ]] && continue
+        name="$(printf '%s' "${k#PROFILE_}" | tr 'A-Z' 'a-z')"
+        members="${PROFILE_DEF[$k]:-}"
+        desc="${PROFILE_DEF[${k}_DESC]:-}"
+        n=0
+        mrows=""
+        IFS=','
+        for tok in $members; do
+            tok="${tok//[[:space:]]/}"
+            [[ -z "$tok" ]] && continue
+            preset="$(pcc_member_name "$tok")"
+            pcc_tier_meta_for "$preset"
+            if [[ "$tok" == *@* ]]; then pinned=1; else pinned=0; fi
+            mrows="${mrows}M|${name}|${preset}|${TIER_PROTO:--}|$(pcc_member_tier "$tok")|${pinned}|${TIER_CERT}"$'\n'
+            n=$((n + 1))
+        done
+        unset IFS
+        # P 行必须先于它的成员行：下面的 python 按 P 建对象、按 M 追加成员
+        printf 'P|%s|%s|%s\n' "$name" "${desc//|//}" "$n" >> "$lst"
+        printf '%s' "$mrows" >> "$lst"
+    done
+
+    LST_JSON="$JSON" LST_SRC="${PROFILES_FILE:-}" python3 - "$lst" <<'PY'
+import json, os, sys
+
+rows = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+profs, order = {}, []
+for l in rows:
+    f = l.split("|")
+    if f[0] == "P":
+        profs[f[1]] = {"name": f[1], "description": f[2], "member_count": int(f[3]),
+                       "members": []}
+        order.append(f[1])
+    else:
+        profs[f[1]]["members"].append({
+            "preset": f[2],
+            "proto": None if f[3] == "-" else f[3],
+            "tier": f[4],
+            "tier_pinned": f[5] == "1",
+            "cert": f[6],
+        })
+for n in order:
+    profs[n]["count"] = len(profs[n]["members"])
+data = {
+    "source": os.environ.get("LST_SRC", ""),
+    "profiles": [profs[n] for n in order],
+    "internal_note": ("PROFILE_INTERNAL 为空：本内核 28 个 gen 档位里没有 socks/http "
+                      "生成器，--include-internal 目前是 no-op"),
+}
+if os.environ.get("LST_JSON") == "1":
+    print(json.dumps({"ok": True, "code": "OK", "message": "profiles", "data": data,
+                      "meta": {"schema": 1, "project": "mihomo"}}, ensure_ascii=False))
+else:
+    print("组合真源: %s" % (data["source"] or "<无>"))
+    print("")
+    cert_txt = {"none": "不需要证书", "self": "自签即可（有真证书更好）",
+                "trusted": "必须真证书", "unknown": "证书要求未导出"}
+    for n in order:
+        p = profs[n]
+        print("%-12s %s（%d 档）" % (p["name"], p["description"] or "", p["count"]))
+        i = 0
+        for m in p["members"]:
+            i += 1
+            tier = m["tier"] + ("（钉住）" if m["tier_pinned"] else "（跟随全局 tier）")
+            print("  %2d. 协议=%-9s 档位=%-15s tier=%-20s %s"
+                  % (i, m["proto"] or "—", m["preset"], tier, cert_txt[m["cert"]]))
+        print("")
+    print("注：协议名现读 kctl server node schema。显示「—」= kctl 还没接通该档位的字段表")
+    print("    （trojan / vmess / ss / snell / mieru / sudoku / anytls），协议名它不导出；")
+    print("    不编假名字 —— 装完后回执 nodes[].proto 会用 listener type 补上真实值。")
+PY
+    rm -f "$lst"
+    return 0
+}
+
+# ---- --list-profiles：列完就退 0（不建、不改、不重载）----
+if (( CLI_LIST_PROFILES )); then
+    pcc_list_profiles
+    exit 0
+fi
+
+
 # ---- 选择器：CLI 层 > -f 层 > 默认值文件层（同层内 PROTO 比 PRESET 具体）----
-P_SELECT=""
-for _lay in c f d; do
-    _vp="V_${_lay}_PROTO"; _vs="V_${_lay}_PRESET"
-    if [[ -n "${!_vp:-}" ]]; then P_SELECT="${!_vp}"; break; fi
-    if [[ -n "${!_vs:-}" ]]; then P_SELECT="${!_vs}"; break; fi
-done
-[[ -z "$P_SELECT" ]] && P_SELECT="vless"
-P_PRESET_INPUT="$(pcc_get PRESET || true)"
+#
+# --profile 模式**不进下面这块**：一整套组合没有"那一个档位"，成员在
+# pcc_run_profile 里逐个展开（每个成员自己设 P_PROFILE/P_PROTO/P_TAGBASE/
+# PROFILE_KIND/P_TIER，再跑一次同一个 pcc_create_loop）。
 
-P_PROTO=""
-P_PROFILE=""
-_isp=0
-for _p in $P_PROTOS; do [[ "$_p" == "$P_SELECT" ]] && { _isp=1; break; }; done
-P_TABLE="$(pcc_build_proto_table)"
-if (( _isp )); then
-    P_PROTO="$P_SELECT"
-    P_PROFILE="$(pcc_profile_of_proto "$P_PROTO" || true)"
-    [[ -z "$P_PROFILE" ]] && pcc_fail UNSUPPORTED \
-        "协议名 $P_PROTO 查不到默认档位（kctl server node schema 回执没有 data.gen）" \
-        "{\"proto\":\"$P_PROTO\",\"step\":\"schema\"}" 3
-else
-    P_PROFILE="$P_SELECT"
-    P_PROTO="$(pcc_proto_of_profile "$P_PROFILE" || true)"
+if [[ -z "$P_PROFILE_SET" ]]; then
+    P_SELECT=""
+    for _lay in c f d; do
+        _vp="V_${_lay}_PROTO"; _vs="V_${_lay}_PRESET"
+        if [[ -n "${!_vp:-}" ]]; then P_SELECT="${!_vp}"; break; fi
+        if [[ -n "${!_vs:-}" ]]; then P_SELECT="${!_vs}"; break; fi
+    done
+    [[ -z "$P_SELECT" ]] && P_SELECT="vless"
+    P_PRESET_INPUT="$(pcc_get PRESET || true)"
+
+    P_PROTO=""
+    P_PROFILE=""
+    _isp=0
+    for _p in $P_PROTOS; do [[ "$_p" == "$P_SELECT" ]] && { _isp=1; break; }; done
+    P_TABLE="$(pcc_build_proto_table)"
+    if (( _isp )); then
+        P_PROTO="$P_SELECT"
+        P_PROFILE="$(pcc_profile_of_proto "$P_PROTO" || true)"
+        [[ -z "$P_PROFILE" ]] && pcc_fail UNSUPPORTED \
+            "协议名 $P_PROTO 查不到默认档位（kctl server node schema 回执没有 data.gen）" \
+            "{\"proto\":\"$P_PROTO\",\"step\":\"schema\"}" 3
+    else
+        P_PROFILE="$P_SELECT"
+        P_PROTO="$(pcc_proto_of_profile "$P_PROFILE" || true)"
+    fi
+
+    PROFILE_KIND="$(pcc_kind_of "$P_PROFILE")"
+
+    P_PRESET="$P_PROFILE"
+    if [[ -n "$P_PRESET_INPUT" && "$P_PRESET_INPUT" != "$P_PROFILE" ]]; then
+        P_PRESET="$P_PRESET_INPUT"
+    fi
+    P_TAGBASE="$(printf '%s-%s' "$P_TAG" "$P_PRESET" | tr -c 'A-Za-z0-9._-' '-')"
 fi
-
-PROFILE_KIND=""
-case "$P_PROFILE" in
-    *grpc*)  PROFILE_KIND="grpc" ;;
-    *xhttp*) PROFILE_KIND="xhttp" ;;
-    *ws*)    PROFILE_KIND="ws" ;;
-    *)       PROFILE_KIND="tcp" ;;
-esac
-
-P_PRESET="$P_PROFILE"
-if [[ -n "$P_PRESET_INPUT" && "$P_PRESET_INPUT" != "$P_PROFILE" ]]; then
-    P_PRESET="$P_PRESET_INPUT"
-fi
-P_TAGBASE="$(printf '%s-%s' "$P_TAG" "$P_PRESET" | tr -c 'A-Za-z0-9._-' '-')"
 
 # =============================================================
 # 五、回执（--json）
@@ -538,17 +911,26 @@ P_TAGBASE="$(printf '%s-%s' "$P_TAG" "$P_PRESET" | tr -c 'A-Za-z0-9._-' '-')"
 # 节点与告警都走 TSV（字段固定、值里不许有 | 和换行；err 文本写入前已把 |
 # 换成 /）。最终 JSON 由 python3 组装 —— 中文/引号/路径都交给它转义。
 # =============================================================
-node_add() {  # tag proto profile port transport security enc reused ok err config client
+node_add() {  # tag proto profile port transport security enc reused ok err config client [tier]
     local tag="$1" proto="$2" prof="$3" port="${4:-0}" tr="${5:-tcp}" sec="${6:-unknown}"
     local enc="${7:-0}" reused="${8:-0}" nok="${9:-1}" err="${10:-}" cfg="${11:-}" cli="${12:-}"
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    # 第 13 列 tier：--profile 下一套里各档的监听形态可以不同（直连 @public /
+    # 回源 @loopback），逐节点记下来，回执才能说清"这个节点到底听哪儿"。
+    local ntier="${13:-${P_TIER:-}}"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
         "$tag" "$proto" "$prof" "$port" "$tr" "$sec" "$enc" "$reused" "$nok" \
-        "$(printf '%s' "$err" | tr '|' '/')" "$cfg" "$cli" >> "$NODE_TSV"
+        "$(printf '%s' "$err" | tr '|' '/')" "$cfg" "$cli" "$ntier" >> "$NODE_TSV"
 }
 warn_add() {  # tag msg
     printf '%s|%s\n' "$1" "$(printf '%s' "$2" | tr '|\n' '/ ')" >> "$WARN_TSV"
 }
 warn_global() { warn_add "_" "$1"; }
+# 契约 §10.2：skipped[] 只收"本机装不了"的档位（缺真证书 / 内核不支持该协议），
+# 与"失败"（端口冲突/超时/参数错）分开记 —— 混在一起就分不出
+# "这台机器本来就不该装它"和"这次装坏了"。
+skip_add() {  # $1=档位名 $2=原因
+    printf '%s|%s\n' "$1" "$(printf '%s' "$2" | tr '|\n' '/ ')" >> "$SKIP_TSV"
+}
 
 P_SERVICE="untouched"
 P_NG_HOST="none"
@@ -565,7 +947,11 @@ pcc_emit() {  # $1=ok(0|1) $2=code $3=message
     if [[ "$JSON" != "1" ]]; then
         if [[ "$isok" == "1" ]]; then
             pcc_say "ok: $msg"
-            pcc_say "  preset : $P_PRESET   (proto=${P_PROTO:-?} profile=$P_PROFILE)"
+            if [[ -n "$P_PROFILE_SET" ]]; then
+                pcc_say "  profile: $P_PROFILE_SET（${#PROFILE_MEMBERS[@]} 档，逐档串行）"
+            else
+                pcc_say "  preset : $P_PRESET   (proto=${P_PROTO:-?} profile=$P_PROFILE)"
+            fi
             pcc_say "  tier   : $P_TIER     cdn=$P_CDN    service=$P_SERVICE"
             local line tag
             while IFS= read -r line; do
@@ -573,6 +959,13 @@ pcc_emit() {  # $1=ok(0|1) $2=code $3=message
                 tag="${line%%|*}"
                 pcc_say "  node   : $tag"
             done < "$NODE_TSV"
+            # 契约 §10.2：skipped 要在人也能看见，不然"装了一半"看不出为什么
+            if [[ -s "$SKIP_TSV" ]]; then
+                local sp sr
+                while IFS='|' read -r sp sr; do
+                    [[ -n "$sp" ]] && pcc_say "  skip   : $sp —— $sr"
+                done < "$SKIP_TSV"
+            fi
         else
             pcc_err "[$code] $msg"
             local line
@@ -584,7 +977,8 @@ pcc_emit() {  # $1=ok(0|1) $2=code $3=message
         return 0
     fi
     P_OK="$isok" P_CODE="$code" P_MSG="$msg" \
-    NTSV="$NODE_TSV" WTSV="$WARN_TSV" \
+    NTSV="$NODE_TSV" WTSV="$WARN_TSV" STS_T="$SKIP_TSV" \
+    D_PROFSET="$P_PROFILE_SET" D_PROFSRC="$PROFILES_FILE" \
     D_PRESET="$P_PRESET" D_PRESET_INPUT="$P_PRESET_INPUT" D_PROTO="$P_PROTO" \
     D_PROFILE="$P_PROFILE" D_TIER="$P_TIER" D_PORT_IN="$P_PORT" \
     D_DOMAIN="$P_DOMAIN" D_TAG="$P_TAG" D_COUNT="$P_COUNT" D_CDN="$P_CDN" \
@@ -605,12 +999,17 @@ nodes = []
 for line in open(g("NTSV"), encoding="utf-8").read().splitlines():
     if not line.strip():
         continue
-    f = (line.split("|") + [""] * 12)[:12]
-    tag, proto, prop, port, tr, sec, enc, reused, nok, err, cfg, cli = f
+    f = (line.split("|") + [""] * 13)[:13]
+    tag, proto, prop, port, tr, sec, enc, reused, nok, err, cfg, cli, ntier = f
     nodes.append({
         "tag": tag,
         "proto": proto or None,
+        # 契约 §10.2 的键名是 preset（档位名）；本人原有键叫 profile。
+        # 两个键都给同一个值，免得调用方照哪份契约读都要特判。
+        "preset": prop or None,
         "profile": prop or None,
+        "tier": ntier or None,
+        "action": ("reuse" if truthy(reused) else ("create" if truthy(nok) else "fail")),
         "port": int(port) if str(port).isdigit() else (port or None),
         "transport": tr or None,
         "security": sec or None,
@@ -621,6 +1020,14 @@ for line in open(g("NTSV"), encoding="utf-8").read().splitlines():
         "config": cfg or None,
         "client_config": cli or None,
     })
+
+# 契约 §10.2 的 skipped[]：本机装不了的档位（缺真证书 / 内核不支持该协议）
+skips = []
+for line in open(g("STS_T"), encoding="utf-8").read().splitlines():
+    if not line.strip():
+        continue
+    sp, sr = (line.split("|", 1) + [""])[:2]
+    skips.append({"preset": sp or None, "reason": sr or ""})
 
 warns = {}
 for line in open(g("WTSV"), encoding="utf-8").read().splitlines():
@@ -653,16 +1060,24 @@ cdn = {
 }
 data = {
     "project": "mihomo",
-    "preset": g("D_PRESET") or None,
+    # 契约 §10.2：--profile 模式 data.preset = null（档位名逐个在 nodes[].preset）；
+    # 单档模式仍是那个档位名（旧行为不变）。
+    "preset": None if g("D_PROFSET") else (g("D_PRESET") or None),
     "preset_input": g("D_PRESET_INPUT") or None,
     "proto": g("D_PROTO") or None,
-    "profile": g("D_PROFILE") or None,
+    # data.profile：单档模式 = 实际档位名（旧行为，别破坏）；--profile 模式 =
+    # profile 名（契约 §10.2）。档位名在 data.preset 与 nodes[].preset。
+    "profile": (g("D_PROFSET") or None) or (g("D_PROFILE") or None),
+    "profile_source": g("D_PROFSRC") or None,
     "tier": g("D_TIER") or None,
     "port": first_port,
     "port_input": g("D_PORT_IN") or None,
     "domain": g("D_DOMAIN") or None,
     "tag_prefix": g("D_TAG") or None,
-    "count": int(count_in) if count_in.isdigit() else 1,
+    # --profile 的 count = 本次**真正处理**的档位数（契约 §10.2 的例子里 4 档 4 个
+    # 节点、另 1 个进 skipped，count 数的是 nodes 而不是 skipped）
+    "count": (len(nodes) if g("D_PROFSET")
+              else (int(count_in) if count_in.isdigit() else 1)),
     # dry-run 时 created 恒为 0：**什么都没建**，别让调用方把它当已建数量。
     # 计划数放 planned（dry-run 之外没有意义，故只在 dry-run 里给）。
     "created": 0 if truthy(g("D_DRY")) else
@@ -675,6 +1090,10 @@ data = {
     "nodes": nodes,
     "cdn": cdn,
     "warnings": allw,
+    "skipped": skips,
+    "skip_count": len(skips),
+    "ok_count": len([n for n in nodes if n["ok"]]),
+    "fail_count": len([n for n in nodes if not n["ok"]]),
 }
 if truthy(g("D_DRY")):
     data["planned"] = len(nodes)
@@ -869,7 +1288,7 @@ pcc_create_one() {  # $1=序号(0基) $2=目标端口(可空) ；成功 0 / 失�
     pcc_used_default_warnings "$tag" "$used" "$port"
 
     node_add "$tag" "$pname" "$prof" "$port" "$tr" "$sec" 0 0 1 "" "$frag" "$client"
-    printf '%s|%s|%s|%s|%s\n' "$tag" "$frag" "$port" "$prof" "$client" >> "$NODE_CTX"
+    printf '%s|%s|%s|%s|%s|%s\n' "$tag" "$frag" "$port" "$prof" "$client" "$P_TIER" >> "$NODE_CTX"
     return 0
 }
 
@@ -1319,9 +1738,57 @@ pcc_ng_remove() {  # $1=slug
 # （kctl version/capabilities/schema、nginx 探测），一个写操作都没有。
 # 任务书还要求把「协议名 → 实际档位」打印出来，所以 dry-run 里做全表解析。
 # =============================================================
+pcc_join_tiers() {  # $1=空格分隔的 tier 列表 → 单值 或 mixed
+    printf '%s' "$1" | awk '{for(i=1;i<=NF;i++) u[$i]=1}
+        END{n=0; for(k in u) n++; if(n==1){for(k in u) print k} else print "mixed"}'
+}
+
+pcc_dry_run_report_profile() {  # --profile 版：逐个档位说清"会建什么"
+    local m preset proto n=0 total cert
+    total=${#PROFILE_MEMBERS[@]}
+    pcc_say "最终参数："
+    pcc_say "  profile        : $P_PROFILE_SET（组合真源 ${PROFILES_FILE:-<无>}）"
+    pcc_say "  成员           : $total 档（逐档串行，每档 1 个节点）"
+    if (( TIER_EXPLICIT )); then
+        pcc_say "  tier           : $P_TIER（用户显式指定 → 成员自带的 @public/@loopback 不生效）"
+    else
+        pcc_say "  tier           : 默认 $P_TIER；带 @public/@loopback 的档位按成员自己的来"
+    fi
+    pcc_say "  cdn            : $P_CDN"
+    pcc_say "  on_exist       : $P_ONEXIST"
+    pcc_say ""
+    pcc_say "逐个档位（协议名 + 档位名，现读 kctl 的 schema）："
+    for m in ${PROFILE_MEMBERS[@]+"${PROFILE_MEMBERS[@]}"}; do
+        n=$((n + 1))
+        preset="$(pcc_member_name "$m")"
+        pcc_tier_meta_for "$preset"
+        proto="$TIER_PROTO"
+        case "$TIER_CERT" in
+            none)    cert="不需要证书" ;;
+            self)    cert="自签即可" ;;
+            trusted) cert="必须真证书（本机没有就 skipped）" ;;
+            *)       cert="证书要求未导出" ;;
+        esac
+        pcc_say "  [$n/$total] 协议=${proto:-—}  档位=$preset  tier=$(pcc_member_tier "$m")  $cert"
+    done
+    pcc_say ""
+    pcc_say "会执行的动作："
+    pcc_say "  逐档 kctl server node create --proto <档位>（一档一个节点，端口内核分配）"
+    case "$P_CDN" in
+        nginx) pcc_say "  → 最后只把**过得了 CDN 的**档位挂到 nginx（其余只 warn 不挂）" ;;
+        argo)  pcc_say "  → 只摆成回源形态；不起 cloudflared、不碰 argo 状态" ;;
+        off)   ;;
+    esac
+    pcc_say "  → 回源档（@loopback / 全局 loopback）改 listen 为 127.0.0.1 后走 m_sync_reload"
+}
+
 pcc_dry_run_report() {
     pcc_say "── dry-run：什么都没做（不建、不改、不重启）──"
     pcc_say ""
+    if [[ -n "$P_PROFILE_SET" ]]; then
+        pcc_dry_run_report_profile
+        return 0
+    fi
     pcc_say "最终参数："
     pcc_say "  preset         : $P_PRESET   (preset_input=${P_PRESET_INPUT:-<空>})"
     pcc_say "  协议名 proto   : ${P_PROTO:-<未知>}"
@@ -1395,6 +1862,32 @@ fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
     pcc_dry_run_report
+    if [[ -n "$P_PROFILE_SET" ]]; then
+        # 契约 §10.5 ⑮：dry-run 的节点数 == profiles.conf 里这一档的条数
+        # （PROFILE_INTERNAL 的档位不在其中，除非 --include-internal）
+        _dry_loop=0
+        _dry_tiers=" "
+        for _m in ${PROFILE_MEMBERS[@]+"${PROFILE_MEMBERS[@]}"}; do
+            _mm="$(pcc_member_name "$_m")"
+            _mt="$(pcc_member_tier "$_m")"
+            pcc_tier_meta_for "$_mm"
+            node_add "$P_TAGBASE-$_mm-planned" "$TIER_PROTO" \
+                     "$_mm" "" "$(pcc_kind_of "$_mm")" "unknown" 0 0 1 "" "" "" "$_mt"
+            [[ "$_mt" == "loopback" ]] && _dry_loop=1
+            _dry_tiers="${_dry_tiers}${_mt} "
+        done
+        # 回执的 data.tier：一套里各档可能不同 → mixed（逐节点真值在 nodes[].tier）
+        P_TIER="$(pcc_join_tiers "$_dry_tiers")"
+        if (( _dry_loop )); then
+            P_LISTEN_PATCHED=1
+            warn_global "tier=loopback：all.sh 没有监听地址参数，install-preset 会改写片段里的 listen 为 127.0.0.1 再走内核 m_sync_reload"
+            [[ "$P_CDN" == "off" ]] && \
+                warn_global "tier=loopback + cdn=off：回源档只在 127.0.0.1 上听，外部无法直连（要对外直连的档位在 profiles.conf 里标 @public）"
+        fi
+        [[ "$P_CDN" == "argo" ]] && P_NG_UPSTREAM="127.0.0.1:<回源档端口>"
+        pcc_emit 1 OK "dry-run"
+        exit 0
+    fi
     _i=0
     while (( _i < P_COUNT )); do
         _want=""
@@ -1441,99 +1934,163 @@ if [[ "$P_CDN" == "nginx" ]]; then
 fi
 
 # ---- 节点循环：复用 / 重建 / 新建 ----
+#
+# 循环体在 pcc_create_loop 里（抽成函数是为了 --profile：一个 profile 是"多个
+# 档位"，逐档串行、每档各跑一遍这个循环）。FAILED/FIRST_* 必须留在全局——
+# 收尾判定与退出码要看**全部档位**的结果（契约 §6.2 事务性）。
 FAILED=0
 FIRST_RC=0
+FIRST_CODE=""
+FIRST_ERR=""
 REUSED_TAGS=" "
-i=0
-while (( i < P_COUNT )); do
-    want_port=""
-    if [[ -n "$P_PORT" ]]; then
-        if [[ "$P_PORT" == *-* ]]; then want_port="$P_PORT"; else want_port="$((P_PORT + i))"; fi
-    fi
-
-    hit=""
-    if [[ "$P_ONEXIST" == "reuse" ]]; then
-        hit="$(pcc_find_marked "$P_PROFILE" "${want_port:-}" "$REUSED_TAGS" || true)"
-    fi
-
-    if [[ -n "$hit" ]]; then
-        frag="${hit%%|*}"; rest="${hit#*|}"
-        tag="$(printf '%s' "$rest" | cut -d'|' -f1)"
-        pf="$(printf '%s' "$rest" | cut -d'|' -f2)"
-        pn="$(printf '%s' "$rest" | cut -d'|' -f3)"
-        pt="$(printf '%s' "$rest" | cut -d'|' -f4)"
-        tier_old="$(printf '%s' "$rest" | cut -d'|' -f5)"
-        cli="$(printf '%s' "$rest" | cut -d'|' -f7)"
-        [[ "$cli" == "/nonexistent/space-path" ]] && cli=""
-        sec="none"
-        if grep -q 'reality-config:' "$frag" 2>/dev/null; then sec="reality"
-        elif grep -qE '^[[:space:]]*certificate:' "$frag" 2>/dev/null; then sec="tls"; fi
-        tr="$PROFILE_KIND"
-        mtr="$(cdn_node_meta_from_fragment "$frag" 2>/dev/null || true)"
-        [[ -n "$mtr" && "$mtr" != "|" ]] && tr="${mtr%%|*}"
-        node_add "$tag" "${pn:-$P_PROTO}" "${pf:-$P_PROFILE}" "${pt:-0}" "$tr" "$sec" 0 1 1 "" "$frag" "$cli"
-        printf '%s|%s|%s|%s|%s\n' "$tag" "$frag" "$pt" "${pf:-$P_PROFILE}" "$cli" >> "$NODE_CTX"
-        REUSED_TAGS="${REUSED_TAGS}${tag} "
-        [[ -n "$tier_old" && "$tier_old" != "$P_TIER" ]] && \
-            warn_add "$tag" "复用节点的监听档位是 $tier_old（本次请求 $P_TIER）—— 复用不重建，要改请用 --on-exist recreate"
-        i=$((i + 1))
-        continue
-    fi
-
-    # recreate：先备份 → 再删（可回滚）→ 再建
-    if [[ "$P_ONEXIST" == "recreate" ]]; then
-        _skip_slot=0
-        while IFS= read -r old; do
-            [[ -n "$old" ]] || continue
-            ofrag="${old%%|*}"; orest="${old#*|}"
-            otag="$(printf '%s' "$orest" | cut -d'|' -f1)"
-            onode="$(printf '%s' "$orest" | cut -d'|' -f6)"
-            ocli="$(printf '%s' "$orest" | cut -d'|' -f7)"
-            [[ "$ocli" == "/nonexistent/space-path" ]] && ocli=""
-            obak="$ROOT/.pcc-preset-bak/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-            if ! mkdir -p "$obak" 2>/dev/null || ! cp -a "$ofrag" "$obak/" 2>/dev/null; then
-                FAILED=$((FAILED + 1)); _skip_slot=1
-                node_add "$otag" "$P_PROTO" "$P_PROFILE" "" "$PROFILE_KIND" "unknown" 0 0 0 \
-                    "recreate 前备份片段失败，未删除旧节点：$ofrag" "" ""
-                continue
-            fi
-            [[ -n "$ocli" && -f "$ocli" ]] && cp -a "$ocli" "$obak/" 2>/dev/null
-            pcc_log "旧节点已备份到 $obak（回滚: cp -a $obak/* $CONFD/）"
-            rout="$(pcc_kctl server node remove --name "${onode:-${ofrag##*/}}")"; rrc=$?
-            if [[ $rrc -ne 0 ]]; then
-                rmsg="$(printf '%s' "$rout" | pcc_json_get message || true)"
-                FAILED=$((FAILED + 1)); _skip_slot=1
-                [[ $FIRST_RC -eq 0 ]] && FIRST_RC=$rrc
-                node_add "$otag" "$P_PROTO" "$P_PROFILE" "" "$PROFILE_KIND" "unknown" 0 0 0 \
-                    "recreate 删旧节点失败：${rmsg:-kctl remove 退出码 $rrc}（备份在 $obak）" "" ""
-            fi
-        done < <(pcc_find_all_marked "$P_PROFILE" "${want_port:-}")
-        if (( _skip_slot )); then i=$((i + 1)); continue; fi
-    fi
-
-    PCC_LAST_CODE=""
-    pcc_create_one "$i" "$want_port"
-    crc=$?
-    if [[ $crc -ne 0 ]]; then
-        FAILED=$((FAILED + 1))
-        if [[ $FIRST_RC -eq 0 ]]; then
-            FIRST_RC=$crc
-            FIRST_CODE="${PCC_LAST_CODE:-INTERNAL}"
-            FIRST_ERR="$(tail -1 "$NODE_TSV" | cut -d'|' -f10)"
+pcc_create_loop() {  # 建/复用当前 P_PROFILE 的 P_COUNT 个节点
+    local i=0 want_port="" hit frag rest tag pf pn pt tier_old cli sec tr mtr crc _last _em
+    local _skip_slot=0 ofrag orest otag onode ocli obak rout rrc rmsg
+    while (( i < P_COUNT )); do
+        want_port=""
+        if [[ -n "$P_PORT" ]]; then
+            if [[ "$P_PORT" == *-* ]]; then want_port="$P_PORT"; else want_port="$((P_PORT + i))"; fi
         fi
-    else
-        _last="$(tail -1 "$NODE_TSV" | cut -d'|' -f1)"
-        REUSED_TAGS="${REUSED_TAGS}${_last} "
-    fi
-    i=$((i + 1))
-done
+
+        hit=""
+        if [[ "$P_ONEXIST" == "reuse" ]]; then
+            hit="$(pcc_find_marked "$P_PROFILE" "${want_port:-}" "$REUSED_TAGS" || true)"
+        fi
+
+        if [[ -n "$hit" ]]; then
+            frag="${hit%%|*}"; rest="${hit#*|}"
+            tag="$(printf '%s' "$rest" | cut -d'|' -f1)"
+            pf="$(printf '%s' "$rest" | cut -d'|' -f2)"
+            pn="$(printf '%s' "$rest" | cut -d'|' -f3)"
+            pt="$(printf '%s' "$rest" | cut -d'|' -f4)"
+            tier_old="$(printf '%s' "$rest" | cut -d'|' -f5)"
+            cli="$(printf '%s' "$rest" | cut -d'|' -f7)"
+            [[ "$cli" == "/nonexistent/space-path" ]] && cli=""
+            sec="none"
+            if grep -q 'reality-config:' "$frag" 2>/dev/null; then sec="reality"
+            elif grep -qE '^[[:space:]]*certificate:' "$frag" 2>/dev/null; then sec="tls"; fi
+            tr="$PROFILE_KIND"
+            mtr="$(cdn_node_meta_from_fragment "$frag" 2>/dev/null || true)"
+            [[ -n "$mtr" && "$mtr" != "|" ]] && tr="${mtr%%|*}"
+            # NODE_CTX 第 6 列 = 这个节点**实际**的监听档位（复用时用旧节点记录的，
+            # 不是本次请求的）：--profile 下一套里各档可以不同，tier=loopback 的
+            # 落地与回读都要按节点自己那一列来。
+            node_add "$tag" "${pn:-$P_PROTO}" "${pf:-$P_PROFILE}" "${pt:-0}" "$tr" "$sec" 0 1 1 "" "$frag" "$cli" "${tier_old:-$P_TIER}"
+            printf '%s|%s|%s|%s|%s|%s\n' "$tag" "$frag" "$pt" "${pf:-$P_PROFILE}" "$cli" "${tier_old:-$P_TIER}" >> "$NODE_CTX"
+            REUSED_TAGS="${REUSED_TAGS}${tag} "
+            [[ -n "$tier_old" && "$tier_old" != "$P_TIER" ]] && \
+                warn_add "$tag" "复用节点的监听档位是 $tier_old（本次请求 $P_TIER）—— 复用不重建，要改请用 --on-exist recreate"
+            i=$((i + 1))
+            continue
+        fi
+
+        # recreate：先备份 → 再删（可回滚）→ 再建
+        if [[ "$P_ONEXIST" == "recreate" ]]; then
+            _skip_slot=0
+            while IFS= read -r old; do
+                [[ -n "$old" ]] || continue
+                ofrag="${old%%|*}"; orest="${old#*|}"
+                otag="$(printf '%s' "$orest" | cut -d'|' -f1)"
+                onode="$(printf '%s' "$orest" | cut -d'|' -f6)"
+                ocli="$(printf '%s' "$orest" | cut -d'|' -f7)"
+                [[ "$ocli" == "/nonexistent/space-path" ]] && ocli=""
+                obak="$ROOT/.pcc-preset-bak/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+                if ! mkdir -p "$obak" 2>/dev/null || ! cp -a "$ofrag" "$obak/" 2>/dev/null; then
+                    FAILED=$((FAILED + 1)); _skip_slot=1
+                    node_add "$otag" "$P_PROTO" "$P_PROFILE" "" "$PROFILE_KIND" "unknown" 0 0 0 \
+                        "recreate 前备份片段失败，未删除旧节点：$ofrag" "" ""
+                    continue
+                fi
+                [[ -n "$ocli" && -f "$ocli" ]] && cp -a "$ocli" "$obak/" 2>/dev/null
+                pcc_log "旧节点已备份到 $obak（回滚: cp -a $obak/* $CONFD/）"
+                rout="$(pcc_kctl server node remove --name "${onode:-${ofrag##*/}}")"; rrc=$?
+                if [[ $rrc -ne 0 ]]; then
+                    rmsg="$(printf '%s' "$rout" | pcc_json_get message || true)"
+                    FAILED=$((FAILED + 1)); _skip_slot=1
+                    [[ $FIRST_RC -eq 0 ]] && FIRST_RC=$rrc
+                    node_add "$otag" "$P_PROTO" "$P_PROFILE" "" "$PROFILE_KIND" "unknown" 0 0 0 \
+                        "recreate 删旧节点失败：${rmsg:-kctl remove 退出码 $rrc}（备份在 $obak）" "" ""
+                fi
+            done < <(pcc_find_all_marked "$P_PROFILE" "${want_port:-}")
+            if (( _skip_slot )); then i=$((i + 1)); continue; fi
+        fi
+
+        PCC_LAST_CODE=""
+        pcc_create_one "$i" "$want_port"
+        crc=$?
+        if [[ $crc -ne 0 ]]; then
+            _em="$(tail -1 "$NODE_TSV" | cut -d'|' -f10)"
+            # 契约 §10.1：--profile 下"本机装不了"的档位（kctl 的 UNSUPPORTED=3：
+            # 缺真证书 / 内核不支持该协议 / 试验开关没开）进 skipped[]，**不算失败**，
+            # 整体退出码仍是 0；其它错（端口冲突 4 / 参数 2 / 超时 6 / 内部 1）照旧
+            # 记失败并让退出码非 0 —— 两类混在一起就分不出"不该装"和"装坏了"。
+            if [[ -n "$P_PROFILE_SET" ]] && pcc_skip_reason "${PCC_LAST_CODE:-}" "$_em"; then
+                sed -i '$d' "$NODE_TSV"     # 撤销刚写的那条失败行：skipped 不是节点
+                skip_add "$P_PROFILE" "$PCC_SKIP_WHY"
+                pcc_log "[skip] 档位 $P_PROFILE 本机装不了：$PCC_SKIP_WHY"
+            else
+                FAILED=$((FAILED + 1))
+                if [[ $FIRST_RC -eq 0 ]]; then
+                    FIRST_RC=$crc
+                    FIRST_CODE="${PCC_LAST_CODE:-INTERNAL}"
+                    FIRST_ERR="$_em"
+                fi
+            fi
+        else
+            _last="$(tail -1 "$NODE_TSV" | cut -d'|' -f1)"
+            REUSED_TAGS="${REUSED_TAGS}${_last} "
+        fi
+        i=$((i + 1))
+    done
+}
+
+pcc_run_profile() {  # 契约 §10.1：一次装一整套组合 —— 逐档串行，逐节点记账
+    local m idx=0 total preset tiers=" "
+    total=${#PROFILE_MEMBERS[@]}
+    for m in "${PROFILE_MEMBERS[@]}"; do
+        idx=$((idx + 1))
+        preset="$(pcc_member_name "$m")"
+        # 每个成员自己的一套"全局"：档位名 / 协议名 / tag 前缀 / 传输类别 / 监听档位
+        P_PROFILE="$preset"
+        P_PRESET="$preset"
+        pcc_tier_meta_for "$preset"
+        P_PROTO="$TIER_PROTO"
+        P_TAGBASE="$(printf '%s-%s' "$P_TAG" "$preset" | tr -c 'A-Za-z0-9._-' '-')"
+        PROFILE_KIND="$(pcc_kind_of "$preset")"
+        P_TIER="$(pcc_member_tier "$m")"
+        P_COUNT=1
+        tiers="${tiers}${P_TIER} "
+        pcc_log "[$idx/$total] 档位 $preset（协议=${P_PROTO:-kctl 未导出}，tier=$P_TIER）"
+        pcc_create_loop
+    done
+    # 回执的 data.tier：一套里各档可以不同（直连 public + 回源 loopback），
+    # 一个值讲不清就如实写 mixed；逐节点的真值在 nodes[].tier。
+    P_TIER="$(pcc_join_tiers "$tiers")"
+    return 0
+}
+
+# --profile：逐档串行；否则就跑当前这一个档位（与加 --profile 之前逐字一致）
+if [[ -n "$P_PROFILE_SET" ]]; then
+    pcc_run_profile
+else
+    pcc_create_loop
+fi
 
 # ---- tier=loopback：改片段 + 走内核自己的 m_sync_reload ----
+#
+# --profile 下一套里的档位可以各自不同的监听形态（reality 直连 @public、
+# ws/grpc 回源 @loopback），所以这里看的是**每个节点自己那一列 tier**
+# （NODE_CTX 第 6 列），不再看全局 P_TIER。
 PATCH_FAIL=0
-if [[ "$P_TIER" == "loopback" ]]; then
+_any_loop=0
+while IFS='|' read -r _at _af _ap _apf _ac _atier; do
+    [[ "$_atier" == "loopback" ]] && { _any_loop=1; break; }
+done < "$NODE_CTX"
+if (( _any_loop )); then
     P_LISTEN_PATCHED=1
     patched_any=0
-    while IFS='|' read -r tag frag port prof cli; do
+    while IFS='|' read -r tag frag port prof cli ntier; do
+        [[ "$ntier" == "loopback" ]] || continue
         [[ -n "$frag" && -f "$frag" ]] || continue
         _n="$(pcc_patch_listen "$frag" 2>/dev/null)"; _prc=$?
         if [[ $_prc -eq 0 ]]; then
@@ -1557,7 +2114,8 @@ if [[ "$P_TIER" == "loopback" ]]; then
             fi
         fi
         if (( PATCH_FAIL == 0 )); then
-            while IFS='|' read -r tag frag port prof cli; do
+            while IFS='|' read -r tag frag port prof cli ntier; do
+                [[ "$ntier" == "loopback" ]] || continue
                 [[ -n "$port" && "$port" =~ ^[0-9]+$ ]] || continue
                 pcc_verify_loopback "$port" || \
                     warn_add "$tag" "回读发现 $port 没有只绑 127.0.0.1（外部仍可达）—— 检查 conf/config.yaml 与内核日志"
@@ -1569,6 +2127,8 @@ if [[ "$P_TIER" == "loopback" ]]; then
         [[ $FIRST_RC -eq 0 ]] && FIRST_RC=6
     fi
     warn_global "tier=loopback 的落地方式：all.sh 把 listen 写死 0.0.0.0，本脚本改写片段那一行后走内核 m_sync_reload（不是 all.sh 的参数）"
+    wloop="$(grep -c "|loopback\$" "$NODE_CTX" || true)"
+    (( ${wloop:-0} > 0 )) && warn_global "本次 $wloop 个节点按回源形态只监听 127.0.0.1（profiles.conf 里标了 @loopback 或全局 tier=loopback 的档位）"
 fi
 
 # ---- --cdn nginx：把本次节点挂到 Nginx 上 ----
@@ -1581,7 +2141,16 @@ if [[ "$P_CDN" == "nginx" && $FAILED -eq 0 ]]; then
         [[ -z "$tr" ]] && tr="tcp"
         case "$tr" in
             ws|grpc|h2|httpupgrade|xhttp) ;;
-            *) pcc_fail UNSUPPORTED "传输 $tr 过不了 CDN（只有 ws/grpc/h2/httpupgrade/xhttp 可以）；档位 $prof" \
+            *)
+                # --profile 是"一整套"：reality / hysteria2 这些**本来就不该**挂在
+                # nginx 后面（它们自己终结 TLS）。整单退 3 会把"节点都建好了、只是
+                # 入口没挂上"变成一条错误；所以 profile 模式只跳过这一档并 warn。
+                # 单档模式仍按契约 §9 硬退 3（用户点名要 nginx 就必须成）。
+                if [[ -n "$P_PROFILE_SET" ]]; then
+                    pcc_warn "档位 $prof 的传输是 $tr，过不了 CDN：nginx 入口跳过它（节点本身照建）"
+                    continue
+                fi
+                pcc_fail UNSUPPORTED "传输 $tr 过不了 CDN（只有 ws/grpc/h2/httpupgrade/xhttp 可以）；档位 $prof" \
                    "{\"step\":\"cdn_nginx\",\"profile\":\"$prof\",\"transport\":\"$tr\"}" 3 ;;
         esac
         if [[ -n "$dupcheck" && "$dupcheck" == *"|$tr:$path|"* ]]; then
@@ -1644,6 +2213,10 @@ _created="$(awk -F'|' '$8=="0" && $9=="1"' "$NODE_TSV" | wc -l)"
 _reused="$(awk -F'|' '$8=="1" && $9=="1"' "$NODE_TSV" | wc -l)"
 if (( _created == 0 && _reused > 0 )); then
     pcc_emit 1 OK "reused"
+elif (( _created == 0 && _reused == 0 )) && [[ -s "$SKIP_TSV" ]]; then
+    # 契约 §10.1：一档都没落地，但每档都是"本机装不了"（缺真证书/内核不支持）
+    # → 退出码 0，message 如实说 skipped，别写 "installed" 骗人。
+    pcc_emit 1 OK "skipped"
 else
     pcc_emit 1 OK "installed"
 fi

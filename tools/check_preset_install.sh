@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
-# check_preset_install.sh —— install-preset.sh 的契约门禁（契约 §8 + §9.4）
+# check_preset_install.sh —— install-preset.sh 的契约门禁（契约 §8 + §9.4 + §10.5）
 #
 # 纯 bash（JSON 解析用 python3，因为契约 ④ 要求"可被 python json.loads 解析"，
 # 这条断言本身就得以 python 的解析器为准）。
@@ -40,7 +40,7 @@ skip() { printf "  ${YELLOW}⏭  %s（跳过）${RESET}\n" "$1"; }
 note() { printf "  ${CYAN}·${RESET} %s\n" "$1"; }
 
 # ---------------- 环境前置 ----------------
-printf "\n${CYAN}═══ install-preset.sh 契约门禁（§8 + §9.4）═══${RESET}\n\n"
+printf "\n${CYAN}═══ install-preset.sh 契约门禁（§8 + §9.4 + §10.5）═══${RESET}\n\n"
 [[ -f "$IP" ]]   || { printf "${RED}找不到 %s${RESET}\n" "$IP"; exit 2; }
 [[ -f "$KCTL" ]] || { printf "${RED}找不到 %s（这台机器没装服务端？）${RESET}\n" "$KCTL"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { printf "${RED}需要 python3${RESET}\n"; exit 2; }
@@ -472,6 +472,187 @@ else
         ok "⑫b 回执 cdn.applied=false，upstream=$up12（没假装挂上了隧道）"
     else
         bad "⑫b 回执 cdn 不对（applied='$(jget "$o12" data/cdn/applied)' upstream='$up12'）"
+    fi
+fi
+
+# ---------------- ⑬-⑰ --profile（契约 §10.5）----------------
+# 组合清单是 --profile 的**唯一真源**：下面几条全部现读 presets/profiles.conf 与
+# src/conf/all.sh 的 ALL_GEN_IDS，不在这里抄第二份名单（抄了就是等着漂）。
+PROF_CONF="$KROOT/presets/profiles.conf"
+
+prof_count() {  # $1=profile 名 → stdout=成员条数（读不到就空）
+    awk -v key="PROFILE_$(printf '%s' "$1" | tr 'a-z' 'A-Z')=" '
+        index($0, key) == 1 {
+            v = substr($0, length(key) + 1)
+            gsub(/[",]/, " ", v)
+            n = split(v, a, " ")
+            c = 0
+            for (i = 1; i <= n; i++) if (a[i] != "") c++
+            print c
+            exit
+        }' "$PROF_CONF" 2>/dev/null
+}
+
+json_rows() {  # stdin=--json 回执 ; $1=python 表达式片段不行，这里只做两种固定取法
+    python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(9)
+what = sys.argv[1]
+data = d.get("data") or {}
+if what == "nodes":
+    for n in data.get("nodes") or []:
+        print("|".join([
+            str(n.get("tag") or ""), str(n.get("preset") or ""), str(n.get("proto") or ""),
+            str(n.get("port") or ""), str(n.get("tier") or ""), str(n.get("config") or ""),
+            "1" if n.get("ok") else "0", "1" if n.get("reused") else "0",
+        ]))
+elif what == "skipped":
+    for k in data.get("skipped") or []:
+        print("|".join([str(k.get("preset") or ""), str(k.get("reason") or "")]))
+elif what == "profiles":
+    for p in data.get("profiles") or []:
+        for m in p.get("members") or []:
+            print("|".join([str(p.get("name") or ""), str(m.get("preset") or ""),
+                            str(m.get("proto") or ""), str(m.get("tier") or "")]))
+' "$1" 2>/dev/null
+}
+
+if [[ ! -f "$PROF_CONF" ]]; then
+    skip "⑬-⑰ 没有 presets/profiles.conf，跳过 --profile 的 5 条"
+else
+    # ⑬ --profile 与 --preset/--proto 同时给 → 退 2（不许静默挑一个）
+    e13a="$(bash "$IP" --profile recommended --preset reality --json 2>/dev/null)"; r13a=$?
+    e13b="$(bash "$IP" --profile full --proto vless --json 2>/dev/null)"; r13b=$?
+    e13c="$(bash "$IP" --profile no-such-profile --json 2>/dev/null)"; r13c=$?
+    if (( r13a == 2 && r13b == 2 && r13c == 2 )) \
+       && [[ "$(jget "$e13a" ok)" == "false" ]] && [[ "$(jget "$e13b" ok)" == "false" ]] \
+       && [[ "$(jget "$e13c" ok)" == "false" ]]; then
+        ok "⑬ --profile 与 --preset/--proto 同时给 → 退 2 且 ok:false（不认识的名字也退 2）"
+    else
+        bad "⑬ 互斥/未知 profile 没守住（rc: ${r13a:-?}/${r13b:-?}/${r13c:-?}）"
+    fi
+
+    # ⑭ --list-profiles：三档齐全、成员都是 all.sh 里真实的 gen 档位、条数与清单一致
+    lp="$(bash "$IP" --list-profiles --json 2>/dev/null)"
+    if ! printf '%s' "$lp" | json_ok; then
+        bad "⑭ --list-profiles --json 不是合法 JSON"
+    else
+        rows="$(printf '%s' "$lp" | json_rows profiles)"
+        GEN_IDS="$(awk -F'"' '/^ALL_GEN_IDS="/{print $2; exit}' "$KROOT/src/conf/all.sh" 2>/dev/null)"
+        names_ok=1
+        for p in minimal recommended full; do
+            grep -q "^$p|" <<< "$rows" || names_ok=0
+        done
+        if (( names_ok )); then
+            ok "⑭ --list-profiles 列全 minimal / recommended / full（$(grep -c . <<< "$rows") 行成员）"
+        else
+            bad "⑭ --list-profiles 少了 minimal/recommended/full 之一"
+        fi
+        badgen=""; cntbad=""
+        while IFS='|' read -r pn preset proto tier; do
+            [[ -n "$pn" ]] || continue
+            [[ -n "$GEN_IDS" && " $GEN_IDS " == *" $preset "* ]] || badgen="${badgen}${pn}:${preset} "
+        done <<< "$rows"
+        for p in minimal recommended full; do
+            want="$(prof_count "$p")"
+            got="$(grep -c "^$p|" <<< "$rows")"
+            [[ -n "$want" && "$want" == "$got" ]] || cntbad="${cntbad}${p}(${want:-?}≠${got}) "
+        done
+        if [[ -z "$badgen" ]]; then
+            ok "⑭b 每个成员都是 all.sh ALL_GEN_IDS 里真实存在的档位（不是编的名字）"
+        else
+            bad "⑭b 有成员不在 all.sh 的 gen 名单里：$badgen"
+        fi
+        if [[ -z "$cntbad" ]]; then
+            ok "⑭c --list-profiles 的条数与 profiles.conf 逐档一致（minimal/recommended/full）"
+        else
+            bad "⑭c 条数与 profiles.conf 不一致：$cntbad"
+        fi
+        if grep -q '^full|PROFILE_INTERNAL' <<< "$rows"; then
+            bad "⑭d internal 的档位混进了 full（契约 §10.1：内部档必须显式 --include-internal）"
+        else
+            ok "⑭d full 里没有内部档（socks/http 这类要不进来必须 --include-internal）"
+        fi
+    fi
+
+    # ⑮ --profile recommended --dry-run：节点数 == 清单条数，且一个文件都没写、没重载
+    dn0="$(frag_count)"; dm0="$(conf_mtime)"; du0="$(unit_stamp)"
+    d15="$(bash "$IP" --profile recommended --dry-run --json 2>"$TMPD/p15.err")"; r15=$?
+    dn1="$(frag_count)"; dm1="$(conf_mtime)"; du1="$(unit_stamp)"
+    want15="$(prof_count recommended)"
+    got15="$(printf '%s' "$d15" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: raise SystemExit(9)
+print(len((d.get("data") or {}).get("nodes") or []))' 2>/dev/null)"
+    if (( r15 == 0 )) && [[ -n "$want15" && "$got15" == "$want15" ]] \
+       && [[ "$dn0" == "$dn1" && "$dm0" == "$dm1" && "$du0" == "$du1" ]]; then
+        ok "⑮ --profile recommended --dry-run：节点数 $got15 == profiles.conf 条数 $want15，且片段数/config mtime/服务启动时间都没变"
+    else
+        bad "⑮ dry-run 计划数不对或动了东西（rc=$r15 计划=${got15:-?} 期望=${want15:-?} 片段 $dn0→$dn1）"
+    fi
+
+    # ⑯ 真装 recommended：逐节点核对 tag/协议/端口/监听地址；装不了的必须进 skipped 而不是报成功
+    P16="$(bash "$IP" --profile recommended --tag-prefix "$TAGP" --json 2>"$TMPD/p16.err")"; r16=$?
+    rows16="$(printf '%s' "$P16" | json_rows nodes)"
+    skips16="$(printf '%s' "$P16" | json_rows skipped)"
+    while IFS='|' read -r ntag npre npro nport ntier ncfg nok nreused; do
+        [[ -n "$ncfg" ]] && CREATED_FRAGS+=("$ncfg")
+    done <<< "$rows16"
+    cnt16="$(grep -c . <<< "$rows16" || true)"
+    skip16="$(grep -c . <<< "$skips16" || true)"
+    want16="$(prof_count recommended)"
+    bad16=""
+    while IFS='|' read -r ntag npre npro nport ntier ncfg nok nreused; do
+        [[ -n "$ntag" ]] || continue
+        [[ "$nok" == "1" ]] || { bad16="${bad16}${npre}:ok=false "; continue; }
+        [[ "$nport" =~ ^[0-9]+$ ]] || bad16="${bad16}${npre}:port='${nport}' "
+        [[ -f "$ncfg" ]] || bad16="${bad16}${npre}:片段不存在 "
+        # 监听地址必须与该节点自己的 tier 一致（回源档只能 127.0.0.1）
+        ln="$(awk '/^[[:space:]]*listen:[[:space:]]*/{gsub(/["\047]/,"",$2); print $2; exit}' "$ncfg" 2>/dev/null)"
+        case "$ntier" in
+            loopback)
+                [[ "$ln" == "127.0.0.1" ]] || bad16="${bad16}${npre}:tier=loopback 但 listen='${ln:-无}' " ;;
+            public)
+                [[ -z "$ln" || "$ln" == "0.0.0.0" || "$ln" == "*" ]] || bad16="${bad16}${npre}:tier=public 但 listen='${ln}' " ;;
+        esac
+    done <<< "$rows16"
+    # skipped 必须带原因（"不许假装装成功"，也不许给个空原因糊过去）
+    badskip=""
+    while IFS='|' read -r spre sreason; do
+        [[ -n "$spre" ]] || continue
+        [[ -n "$sreason" ]] || badskip="${badskip}${spre} "
+    done <<< "$skips16"
+    if (( r16 == 0 )) && [[ -n "$want16" && "$((cnt16 + skip16))" == "$want16" ]] && [[ -z "$bad16" ]]; then
+        ok "⑯ 真装 recommended：$cnt16 个节点逐条核对通过（tag/协议/端口/监听地址），另 $skip16 档进 skipped（带原因）"
+    else
+        bad "⑯ 真装 recommended 有问题（rc=$r16 节点=$cnt16 skipped=$skip16 期望=$want16）${bad16:+｜$bad16}"
+    fi
+    if [[ -z "$badskip" ]] && (( skip16 == 0 )); then
+        ok "⑯b 本机没有 skipped 的档位（证书齐全，recommended 全装上了）"
+    elif [[ -z "$badskip" ]]; then
+        ok "⑯b skipped[] 每一条都带原因（$skips16）"
+    else
+        bad "⑯b 有 skipped 没写原因：$badskip"
+    fi
+
+    # ⑰ 幂等：同一个 profile 再跑一次 → 全部 reused=true、节点数不变、不新建片段
+    n17a="$(frag_count)"
+    P17="$(bash "$IP" --profile recommended --tag-prefix "$TAGP" --json 2>"$TMPD/p17.err")"; r17=$?
+    n17b="$(frag_count)"
+    rows17="$(printf '%s' "$P17" | json_rows nodes)"
+    notreused=""
+    while IFS='|' read -r ntag npre npro nport ntier ncfg nok nreused; do
+        [[ -n "$ntag" ]] || continue
+        [[ "$nreused" == "1" ]] || notreused="${notreused}${npre} "
+    done <<< "$rows17"
+    cnt17="$(grep -c . <<< "$rows17" || true)"
+    if (( r17 == 0 )) && [[ -z "$notreused" ]] && [[ "$n17a" == "$n17b" ]] && [[ "$cnt17" == "$cnt16" ]]; then
+        ok "⑰ 同 profile 连跑两次：第二次全部 reused=true，节点数不变（$cnt17），片段数没变（$n17a）"
+    else
+        bad "⑰ 幂等没守住（rc=$r17 未复用=${notreused:-无} 节点 $cnt16→$cnt17 片段 $n17a→$n17b）"
     fi
 fi
 
