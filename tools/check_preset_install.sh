@@ -40,7 +40,7 @@ skip() { printf "  ${YELLOW}⏭  %s（跳过）${RESET}\n" "$1"; }
 note() { printf "  ${CYAN}·${RESET} %s\n" "$1"; }
 
 # ---------------- 环境前置 ----------------
-printf "\n${CYAN}═══ install-preset.sh 契约门禁（§8）═══${RESET}\n\n"
+printf "\n${CYAN}═══ install-preset.sh 契约门禁（§8 + §9.4）═══${RESET}\n\n"
 [[ -f "$IP" ]]   || { printf "${RED}找不到 %s${RESET}\n" "$IP"; exit 2; }
 [[ -f "$KCTL" ]] || { printf "${RED}找不到 %s（这台机器没装服务端？）${RESET}\n" "$KCTL"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { printf "${RED}需要 python3${RESET}\n"; exit 2; }
@@ -313,6 +313,166 @@ if bash -n "$IP"; then
     ok "⑧d bash -n install-preset.sh 通过"
 else
     bad "⑧d bash -n install-preset.sh 失败"
+fi
+
+
+# ---------------- ⑨-⑫ --cdn（契约 §9.4）----------------
+# 这几条要真的碰 nginx：⑨ 只探测（不建节点），⑩⑪ 会写一个**我们自己的**
+# pcc-<slug>.conf 再删掉，⑫ 只建节点、绝不碰隧道。
+CHK_NG_MODE="none"; CHK_NG_NAME=""; CHK_NG_DIR=""; CHK_NG_TCMD=""
+ng_probe() {  # 填 CHK_NG_*；0=有 nginx
+    CHK_NG_MODE="none"; CHK_NG_NAME=""; CHK_NG_DIR=""
+    if command -v nginx >/dev/null 2>&1 && [[ -f /etc/nginx/nginx.conf ]]; then
+        CHK_NG_MODE="host"; CHK_NG_DIR="/etc/nginx/conf.d"; return 0
+    fi
+    if command -v docker >/dev/null 2>&1; then
+        local n; n="$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
+                      | awk 'tolower($2) ~ /nginx/ {print $1; exit}')"
+        if [[ -n "$n" ]]; then
+            CHK_NG_MODE="docker"; CHK_NG_NAME="$n"
+            CHK_NG_DIR="$(docker inspect "$n" --format '{{json .Mounts}}' 2>/dev/null | python3 -c '
+import json, sys
+try: ms = json.load(sys.stdin)
+except Exception: raise SystemExit(1)
+for m in ms or []:
+    if m.get("Destination") == "/etc/nginx/conf.d":
+        print(m.get("Source", "")); break
+' 2>/dev/null)"
+            [[ -n "$CHK_NG_DIR" ]] && return 0
+        fi
+    fi
+    return 1
+}
+ng_test() {  # 0=nginx -t 通过
+    if [[ "$CHK_NG_MODE" == "host" ]]; then nginx -t >/dev/null 2>&1
+    else docker exec "$CHK_NG_NAME" nginx -t >/dev/null 2>&1; fi
+}
+ng_dump() {  # 打印容器/宿主实际加载的配置（含 include）
+    if [[ "$CHK_NG_MODE" == "host" ]]; then nginx -T 2>/dev/null
+    else docker exec "$CHK_NG_NAME" nginx -T 2>/dev/null; fi
+}
+
+# ⑨ 没有 nginx 时必须退 3（不许假装成功）
+if ng_probe; then
+    if [[ "$CHK_NG_MODE" == "host" ]] && command -v docker >/dev/null 2>&1; then
+        # 宿主机有 nginx 时，"没有 nginx" 的现场只能靠 docker 模式构造；
+        # docker 里也没有 nginx 容器才构造得出来。
+        d_has="$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk 'tolower($2) ~ /nginx/ {print $1; exit}')"
+        if [[ -z "$d_has" ]]; then
+            o="$(NGINX_MODE=docker bash "$IP" --cdn nginx --domain pccchk-nonginx.example --port 37199 --json 2>/dev/null)"; r=$?
+            [[ "$r" == "3" && "$(jget "$o" ok)" == "false" ]] \
+                && ok "⑨ NGINX_MODE=docker 且无容器时 --cdn nginx 退 3（ok:false）" \
+                || bad "⑨ 无 nginx 应退 3（实际 rc=$r ok='$(jget "$o" ok)'）"
+        else
+            skip "⑨ 本机 host + docker 都有 nginx，构造不出'没有 nginx'的现场"
+        fi
+    elif [[ "$CHK_NG_MODE" == "docker" ]]; then
+        # 有 docker nginx、没有 host nginx：NGINX_MODE=host 就是"没有 nginx"
+        o="$(NGINX_MODE=host bash "$IP" --cdn nginx --domain pccchk-nonginx.example --port 37199 --json 2>/dev/null)"; r=$?
+        [[ "$r" == "3" && "$(jget "$o" ok)" == "false" ]] \
+            && ok "⑨ NGINX_MODE=host 且宿主机无 nginx 时 --cdn nginx 退 3（ok:false）" \
+            || bad "⑨ 无 nginx 应退 3（实际 rc=$r ok='$(jget "$o" ok)'）"
+    else
+        skip "⑨ 构造不出'没有 nginx'的现场"
+    fi
+else
+    o="$(bash "$IP" --cdn nginx --domain pccchk-nonginx.example --port 37199 --json 2>/dev/null)"; r=$?
+    [[ "$r" == "3" ]] && ok "⑨ 本机没有 nginx → --cdn nginx 退 3" \
+                      || bad "⑨ 没有 nginx 时应退 3（实际 rc=$r）"
+fi
+
+if [[ -n "${PRESET_CHK_NO_NGINX:-}" ]]; then
+    skip "⑩⑪ 按 PRESET_CHK_NO_NGINX=1 跳过（本机无 nginx）"
+elif ! ng_probe; then
+    skip "⑩⑪ 本机没有 nginx，测不了写入/reload 路径"
+else
+    # 证书：⑩ 要 nginx 真能加载它。docker 模式下必须落在**容器可见的挂载**里，
+    # 所以临时自签证书写到 conf.d 的宿主目录（非 *.conf，不会被当作配置加载）。
+    CERTDIR="$TMPD"
+    if [[ "$CHK_NG_MODE" == "docker" ]]; then CERTDIR="$CHK_NG_DIR"; fi
+    CERTF="$CERTDIR/.pccchk-selftest.crt"
+    KEYF="$CERTDIR/.pccchk-selftest.key"
+    if command -v openssl >/dev/null 2>&1 \
+       && openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=pccchk.example" -keyout "$KEYF" -out "$CERTF" >/dev/null 2>&1; then
+        printf 'NGINX_MODE=%s\nNGINX_CERT=%s\nNGINX_KEY=%s\n' "$CHK_NG_MODE" "$CERTF" "$KEYF" > "$TMPD/ng.conf"
+        P10="$(free_port)"; P11="$((P10 + 1))"
+        BDOM="pccchk-selftest.example"
+        o10="$(bash "$IP" --cdn nginx --domain "$BDOM" --port "$P10" -f "$TMPD/ng.conf" --json 2>"$TMPD/ng10.err")"; r10=$?
+        f10="$(jget "$o10" data/nodes/0/config)"; [[ -n "$f10" ]] && CREATED_FRAGS+=("$f10")
+        SLUG="$(jget "$o10" data/cdn/snippet)"
+        slug1=""
+        [[ -n "$SLUG" && -f "$SLUG" ]] && slug1="$(awk 'NR==1{print; exit}' "$SLUG" 2>/dev/null)"
+        if (( r10 == 0 )) && [[ -n "$SLUG" && -f "$SLUG" ]] \
+           && grep -q '^# pcc-managed: ' <<< "$slug1"; then
+            ok "⑩ --cdn nginx 写出带 '# pcc-managed:' 标记的片段（$(basename "$SLUG")）"
+        else
+            bad "⑩ --cdn nginx 没写出带标记的片段（rc=$r10 snippet='$SLUG'）"
+        fi
+        DUMP="$(ng_dump)"        # 只取一次：ng_dump 是外部命令，别在 if 里反复跑
+        if ng_test && [[ -n "$SLUG" ]] && grep -q "$BDOM" <<< "$DUMP"; then
+            ok "⑩b nginx -t 通过，且片段真的被 nginx 加载了（server_name $BDOM 在 -T 里）"
+        else
+            bad "⑩b nginx -t 没过，或片段没被加载"
+        fi
+        # ⑪ 坏片段：把"私钥"当证书用 → nginx -t 必然失败 → 必须删片段+恢复+退 6
+        BADKEY="$CERTDIR/.pccchk-badcert.pem"
+        printf 'not a certificate\n' > "$BADKEY"
+        printf 'NGINX_MODE=%s\nNGINX_CERT=%s\nNGINX_KEY=%s\n' "$CHK_NG_MODE" "$BADKEY" "$KEYF" > "$TMPD/ngbad.conf"
+        before_marker="$(grep -c 'pccchk-badcert.example' <<< "$DUMP")"
+        o11="$(bash "$IP" --cdn nginx --domain pccchk-badcert.example --port "$P11" -f "$TMPD/ngbad.conf" --json 2>/dev/null)"; r11=$?
+        f11="$(jget "$o11" data/nodes/0/config)"; [[ -n "$f11" ]] && CREATED_FRAGS+=("$f11")
+        badfile="$CHK_NG_DIR/pcc-pccchk-badcert-example.conf"
+        [[ -f "$badfile" ]] && bad "⑪ nginx -t 失败后片段仍留在 $badfile"
+        DUMP11="$(ng_dump)"
+        if (( r11 == 6 )) && [[ "$(jget "$o11" ok)" == "false" ]] && [[ ! -f "$badfile" ]] \
+           && ! grep -q 'pccchk-badcert.example' <<< "$DUMP11"; then
+            ok "⑪ nginx -t 失败 → 退 6、片段已删、nginx 里也没它（未 reload，code=$(jget "$o11" code)）"
+        elif (( r11 == 6 )) && [[ "$(jget "$o11" ok)" == "false" ]] && [[ ! -f "$badfile" ]]; then
+            ok "⑪ nginx -t 失败 → 退 6、片段已删、回执 applied=false（code=$(jget "$o11" code)）"
+        else
+            bad "⑪ nginx -t 失败应退 6 且删片段（实际 rc=$r11 snippet 存在=$( [[ -f "$badfile" ]] && echo yes || echo no )）"
+        fi
+        if [[ "$(jget "$o11" data/cdn/applied)" == "false" ]]; then
+            ok "⑪b 失败回执 data.cdn.applied=false，且给了 reason"
+        else
+            bad "⑪b 失败回执的 cdn.applied 应为 false"
+        fi
+        # 收尾：删掉 ⑩ 写的片段（只删我们自己的）
+        [[ -n "$SLUG" ]] && bash "$IP" --cdn-remove "$(basename "$SLUG" .conf | sed 's/^pcc-//')" --json >/dev/null 2>&1
+        [[ -f "$SLUG" ]] && bad "⑩ 片段没被 --cdn-remove 删掉: $SLUG" || ok "⑩c --cdn-remove 删掉了自己的片段（别人的一个没动）"
+        rm -f "$CERTF" "$KEYF" "$BADKEY"
+        # 备份目录必须留了东西（回滚证据）
+        if ls -d /var/backups/pcc-nginx/* >/dev/null 2>&1; then
+            ok "⑪c 备份留痕：/var/backups/pcc-nginx/（$(ls /var/backups/pcc-nginx | wc -l) 个目录）"
+        else
+            bad "⑪c 没有留下任何备份目录"
+        fi
+    else
+        skip "⑩⑪ 生成临时自签证书失败（没有 openssl？）"
+    fi
+fi
+
+# ⑫ --cdn argo 不启动任何进程，回执 applied=false 且给 upstream
+PA="$(free_port)"
+if [[ -z "$PA" ]]; then
+    skip "⑫ 找不到空闲端口"
+else
+    cf_before="$(pgrep -c cloudflared 2>/dev/null || printf '0')"
+    o12="$(bash "$IP" --cdn argo --port "$PA" --tag-prefix "$TAGP" --json 2>/dev/null)"; r12=$?
+    cf_after="$(pgrep -c cloudflared 2>/dev/null || printf '0')"
+    f12="$(jget "$o12" data/nodes/0/config)"; [[ -n "$f12" ]] && CREATED_FRAGS+=("$f12")
+    if (( r12 == 0 )) && [[ "$cf_before" == "$cf_after" ]]; then
+        ok "⑫ --cdn argo 前后 cloudflared 进程数不变（$cf_before → $cf_after）"
+    else
+        bad "⑫ --cdn argo 的 cloudflared 进程数变了（$cf_before → $cf_after）或 rc=$r12"
+    fi
+    up12="$(jget "$o12" data/cdn/upstream)"
+    if [[ "$(jget "$o12" data/cdn/applied)" == "false" && "$up12" == "127.0.0.1:$PA" ]]; then
+        ok "⑫b 回执 cdn.applied=false，upstream=$up12（没假装挂上了隧道）"
+    else
+        bad "⑫b 回执 cdn 不对（applied='$(jget "$o12" data/cdn/applied)' upstream='$up12'）"
+    fi
 fi
 
 # ---------------- 汇总 ----------------

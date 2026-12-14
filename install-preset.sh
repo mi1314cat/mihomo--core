@@ -99,6 +99,9 @@ P_LISTEN_PATCHED="0"
 PROFILE_KIND="tcp"
 P_TAGBASE="pcc"
 P_TABLE=""
+NG_FAIL_CODE=""
+NG_FAIL_MSG=""
+NG_FAIL_RC=""
 CLI_FILE=""
 CLI_REMOVE_SLUG=""
 DRY_RUN=0
@@ -274,9 +277,26 @@ pcc_load_layer() {  # $1=层(d|f) $2=文件
     return 0
 }
 
+# 环境变量层的白名单：只放**名字唯一、不会被别的程序占用**的键。
+# PORT / DOMAIN / PROTO 这类通用名**不读环境变量** —— 生产机的 shell 里
+# 随时可能有同名变量，读了就是"配置随环境漂"。CDN 三个键（NGINX_MODE/
+# NGINX_CERT/NGINX_KEY）足够特殊，既能被 CI/测试驱动，又不会误伤。
+PCC_ENV_KEYS="NGINX_MODE NGINX_CERT NGINX_KEY"
+
+pcc_load_env() {
+    local k v
+    for k in $PCC_ENV_KEYS; do
+        v="${!k:-}"
+        [[ -n "$v" ]] && printf -v "V_e_${k}" '%s' "$v"
+    done
+    return 0
+}
+
 pcc_get() {  # $1=KEY ；stdout=值，全层都没设时返回 1
+    # 层优先级（契约 §2 + 环境变量垫在最底下）：
+    #   命令行(c) > -f(f) > presets/defaults.conf(d) > 环境变量(e) > 内建默认
     local key="$1" layer var
-    for layer in c f d; do
+    for layer in c f d e; do
         var="V_${layer}_${key}"
         if [[ -n "${!var:-}" ]]; then printf '%s' "${!var}"; return 0; fi
     done
@@ -339,6 +359,7 @@ done
 # 默认值三层加载：presets/defaults.conf(d) → -f 文件(f) → CLI(c)
 # （c 层不读文件，来自上面的参数解析）
 # -------------------------------------------------------------
+pcc_load_env
 DEF_FILE="$SELF_DIR/presets/defaults.conf"
 if [[ -f "$DEF_FILE" ]]; then
     pcc_load_layer d "$DEF_FILE"
@@ -1029,6 +1050,10 @@ pcc_ng_sites() {  # 只读枚举 server_name → "域名<TAB>文件"
     shopt -u nullglob
     for f in ${files[@]+"${files[@]}"}; do
         awk -v file="$f" '
+            # 注释行必须先跳过：站点配置里 "# server_name xxx" 是**说明文字**
+            # （本项目的 nginx_apply.py 生成的站点里就有），当成真实域名会让
+            # existing_sites 出现"的/起不来。/块会导致"这种词（实测踩到）。
+            /^[[:space:]]*#/ { next }
             /(^|[[:space:]])server_name[[:space:]]/ {
                 line=$0
                 sub(/.*server_name[[:space:]]+/, "", line)
@@ -1065,8 +1090,17 @@ pcc_ng_backup() {  # $1=slug → stdout=备份目录；失败 1
 }
 
 pcc_ng_restore() {  # $1=备份目录 $2=目标片段
-    rm -f "$2" 2>/dev/null
-    [[ -d "$1/conf.d" ]] && cp -a "$1/conf.d/." "$NG_CONF/" 2>/dev/null
+    # ★ 只回滚**我们自己的那个文件**，绝不把整个 conf.d 目录倒回去。
+    #   为什么：这台机器上 nginx 配置可能同时被别的管理器改（实测同机就有
+    #   sbpanel / pcc 两套在写 conf.d）。整目录 cp -a 回去会把别人刚写好的
+    #   改动一并回退成我备份时的样子 —— 那不是回滚，那是踩别人。
+    #   目录快照仍然照做（契约 §9.1 要求，用于人工排查），只是不整目录覆盖。
+    local bak="$1" target="$2" base slugfile
+    slugfile="$(basename "$target")"
+    rm -f "$target" 2>/dev/null
+    if [[ -f "$bak/conf.d/$slugfile" ]]; then
+        cp -a "$bak/conf.d/$slugfile" "$target" 2>/dev/null
+    fi
     return 0
 }
 
@@ -1131,14 +1165,16 @@ pcc_ng_render() {
     printf '}\n'
 }
 
-# $1=域名 $2=cert主机路径 $3=key主机路径 $4=locations $5=upstream
-pcc_ng_apply() {
-    local dom="$1" cert_h="$2" key_h="$3" locs="$4" upstream="$5"
-    local slug target cert key bak d f conflicts="" tmpf
+pcc_ng_fail() {  # $1=code $2=message $3=exit → 记进全局并返回 1（不 exit）
+    NG_FAIL_CODE="$1"; NG_FAIL_MSG="$2"; NG_FAIL_RC="$3"
+    P_NG_REASON="$2"
+    return 1
+}
+
+pcc_ng_precheck() {  # $1=域名 → 0=可写；4=被别人的站点占用
+    local dom="$1" slug target d f conflicts=""
     slug="$(pcc_slug "$dom")"
     target="$NG_CONF/pcc-$slug.conf"
-
-    # ---- ② 同名 server_name 冲突 → 退 4（不合并、不覆盖）----
     local existing; existing="$(pcc_ng_sites)"
     while IFS=$'\t' read -r d f; do
         [[ -n "$d" ]] || continue
@@ -1148,24 +1184,36 @@ pcc_ng_apply() {
     done <<< "$existing"
     P_NG_EXISTING="$(printf '%s' "$existing" | cut -f1 | sort -u | grep -v '^$' || true)"
     if [[ -n "$conflicts" ]]; then
-        pcc_fail CONFLICT "server_name $dom 已被其它 nginx 配置占用：$conflicts" \
+        pcc_fail CONFLICT "server_name $dom 已被其它 nginx 配置占用：$conflicts（本脚本不合并、不覆盖别人的站点）" \
             "{\"step\":\"cdn_nginx\",\"domain\":\"$dom\",\"conflict\":\"${conflicts//\"/}\"}" 4
     fi
+    return 0
+}
+
+# $1=域名 $2=cert主机路径 $3=key主机路径 $4=locations $5=upstream
+pcc_ng_apply() {
+    local dom="$1" cert_h="$2" key_h="$3" locs="$4" upstream="$5"
+    local slug target cert key bak d f conflicts="" tmpf
+    slug="$(pcc_slug "$dom")"
+    target="$NG_CONF/pcc-$slug.conf"
+
+    # ---- ② 同名 server_name 冲突 → 退 4（判据与 pcc_ng_precheck 同一份）----
+    pcc_ng_precheck "$dom"
 
     # ---- 证书必须 nginx 能看到（docker 模式下要落在挂载里）----
     if ! cert="$(pcc_ng_in_container "$cert_h")"; then
-        pcc_fail CERT_MISSING "证书 $cert_h 不在 nginx 容器的任何挂载里 —— 把证书放进挂载目录，或用 NGINX_CERT/NGINX_KEY 指定容器可见的路径" \
-            "{\"step\":\"cdn_nginx\",\"cert\":\"$cert_h\"}" 6
+        pcc_ng_fail CERT_MISSING "证书 $cert_h 不在 nginx 容器的任何挂载里 —— 把证书放进挂载目录，或用 NGINX_CERT/NGINX_KEY 指定容器可见的路径" 6
+        return 1
     fi
     if ! key="$(pcc_ng_in_container "$key_h")"; then
-        pcc_fail CERT_MISSING "私钥 $key_h 不在 nginx 容器的任何挂载里" \
-            "{\"step\":\"cdn_nginx\",\"key\":\"$key_h\"}" 6
+        pcc_ng_fail CERT_MISSING "私钥 $key_h 不在 nginx 容器的任何挂载里" 6
+        return 1
     fi
 
     # ---- ④a 备份（到 /var/backups/pcc-nginx/<UTC 时间戳>/）----
     if ! bak="$(pcc_ng_backup "$slug")"; then
-        pcc_fail BACKUP_FAILED "备份 $NG_CONF 到 /var/backups/pcc-nginx 失败，未写任何片段" \
-            '{"step":"cdn_nginx"}' 6
+        pcc_ng_fail BACKUP_FAILED "备份 $NG_CONF 到 /var/backups/pcc-nginx 失败，未写任何片段" 6
+        return 1
     fi
     pcc_log "nginx 备份: $bak"
 
@@ -1173,12 +1221,13 @@ pcc_ng_apply() {
     tmpf="$NG_CONF/.pcc-$slug.conf.tmp.$$"
     if ! pcc_ng_render "$slug" "$dom" "$cert" "$key" "$locs" > "$tmpf" 2>/dev/null; then
         rm -f "$tmpf"
-        pcc_fail INTERNAL "渲染 nginx 片段失败" '{"step":"cdn_nginx"}' 1
+        pcc_ng_fail INTERNAL "渲染 nginx 片段失败" 1
+        return 1
     fi
     if ! mv -f "$tmpf" "$target" 2>/dev/null; then
         rm -f "$tmpf"
-        pcc_fail BACKUP_FAILED "写 nginx 片段失败：$target" \
-            "{\"step\":\"cdn_nginx\",\"file\":\"$target\"}" 6
+        pcc_ng_fail BACKUP_FAILED "写 nginx 片段失败：$target" 6
+        return 1
     fi
     pcc_log "已写片段: $target"
 
@@ -1186,25 +1235,26 @@ pcc_ng_apply() {
     if ! pcc_ng_test; then
         pcc_ng_restore "$bak" "$target"
         pcc_ng_test >/dev/null 2>&1 || pcc_warn "恢复备份后 nginx -t 仍不通过 —— 请人工检查 $NG_CONF"
-        pcc_fail INVALID_CONFIG "nginx -t 未通过：已删除刚写的片段并恢复备份，**未 reload**" \
-            "{\"step\":\"cdn_nginx\",\"file\":\"$target\",\"backup\":\"$bak\",\"reloaded\":false}" 6
+        pcc_ng_fail INVALID_CONFIG "nginx -t 未通过：已删除刚写的片段并恢复备份（$bak），**未 reload**" 6
+        return 1
     fi
 
     # ---- ④d reload：失败 → 恢复备份 + 再 nginx -t + 退 6 ----
     if ! pcc_ng_reload; then
         pcc_ng_restore "$bak" "$target"
         pcc_ng_test >/dev/null 2>&1 || pcc_warn "恢复备份后 nginx -t 不通过 —— 请人工检查 $NG_CONF"
-        pcc_fail RELOAD_FAILED "nginx reload 失败：已恢复备份并重新校验，配置**未生效**" \
-            "{\"step\":\"cdn_nginx\",\"file\":\"$target\",\"backup\":\"$bak\",\"reloaded\":false}" 6
+        pcc_ng_fail RELOAD_FAILED "nginx reload 失败：已恢复备份并重新校验，配置**未生效**" 6
+        return 1
     fi
 
     # ---- ④e 回读状态码（失败只 warn，不影响退出码）----
     P_NG_HTTP=""
     if command -v curl >/dev/null 2>&1; then
         P_NG_HTTP="$(curl -s -o /dev/null -m 6 -w '%{http_code}' -H "Host: $dom" http://127.0.0.1/ 2>/dev/null || true)"
-        if [[ -z "$P_NG_HTTP" || "$P_NG_HTTP" == "000" ]]; then
+        if [[ -z "$P_NG_HTTP" || "$P_NG_HTTP" == "000" || "$P_NG_HTTP" == "0" ]]; then
             pcc_warn "回读 http://127.0.0.1/ (Host: $dom) 失败（不影响退出码）"
             warn_global "nginx 回读失败：本机回环没响应 Host: $dom（容器可能没把 80 发布到宿主）"
+            P_NG_HTTP=""
         fi
     else
         pcc_warn "没有 curl，跳过 nginx 回读"
@@ -1250,6 +1300,7 @@ pcc_ng_remove() {  # $1=slug
         pcc_warn "nginx reload 失败（片段已删，配置需人工重载）"
     fi
     P_NG_SNIPPET="$target"; P_NG_APPLIED="false"; P_NG_REASON="removed"; P_SERVICE="reloaded"
+    P_CDN="nginx"
     P_PRESET="$slug"
     warn_global "已删除 nginx 片段：$target（备份 $bak）"
     pcc_emit 1 OK "cdn removed"
@@ -1375,6 +1426,9 @@ if [[ "$P_CDN" == "nginx" ]]; then
         pcc_fail DOMAIN_REQUIRED "--cdn nginx 需要 --domain（回源 server_name 与证书都必须有域名）" \
             '{"step":"cdn_nginx","field":"domain"}' 6
     fi
+    # 只读冲突预检：域名已被别人的站点占用时**先退 4**，一个节点都不建
+    # （否则用户拿到的是"节点建了、入口没挂上"的半成品）。
+    pcc_ng_precheck "$P_DOMAIN"
     if ! pcc_source_cdn; then
         pcc_fail UNSUPPORTED "找不到 src/lib/cdn.sh 的 cdn_render_location（服务端组件未装？）" \
             '{"step":"cdn_nginx","missing":"cdn_render_location"}' 3
@@ -1546,7 +1600,16 @@ if [[ "$P_CDN" == "nginx" && $FAILED -eq 0 ]]; then
             "{\"step\":\"cdn_nginx\",\"profile\":\"$P_PROFILE\",\"field\":\"cert\"}" 6
     fi
     [[ -z "$locs" ]] && pcc_fail INTERNAL "没有可渲染的 location（节点都没建成？）" '{"step":"cdn_nginx"}' 1
-    pcc_ng_apply "$P_DOMAIN" "$cert_h" "$key_h" "$locs" "$upstream"
+    if ! pcc_ng_apply "$P_DOMAIN" "$cert_h" "$key_h" "$locs" "$upstream"; then
+        # 节点已经建好了，只是入口没挂上：回**完整信封**（带 nodes[]），
+        # 退出码非 0。这样调用方知道"节点在、入口不在"，不会重复建节点。
+        P_NG_APPLIED="false"
+        : "${NG_FAIL_CODE:=INTERNAL}"
+        : "${NG_FAIL_MSG:=nginx 入口未挂上}"
+        : "${NG_FAIL_RC:=1}"
+        pcc_emit 0 "$NG_FAIL_CODE" "$NG_FAIL_MSG"
+        exit "$NG_FAIL_RC"
+    fi
 fi
 
 # ---- --cdn argo：只声明意图，绝不启动隧道 ----
