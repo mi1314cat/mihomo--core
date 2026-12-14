@@ -2597,7 +2597,19 @@ PY
 
   # 走仓库既有的删除路径：面板菜单 3 → delete_config → m_sync_reload →
   # share_revoke_on_delete。TUIC / hysteria2 的 delete_config 额外要一次 y/N。
-  local payload="3\n$idx\n"
+  #
+  # ★ 喂给面板的编号必须是**十进制字面量**（去掉前导零）。
+  #   各协议 delete_config 里是 `num2=$(printf "%02d" "$num")`，而 bash 的
+  #   printf 把以 0 开头的串当**八进制**：`printf "%02d" 08` →
+  #   "08: invalid octal number"，num2 为空 → IN_FILE 拼成 "vless-.yaml"
+  #   → 报"编号不存在" → **什么都没删**，而面板退出码仍是 0，kctl 只能报
+  #   "删除未生效"。
+  #   实测：vless-08 / vless-09（以及任何 18/19/28…）在非交互删除下永远删不掉，
+  #   01-07 却正常 —— 所以这个 bug 藏了很久。
+  #   面板自己用 %02d 把 "8" 补回 "08"，所以去零是安全且正确的。
+  local idx_in="$idx"
+  if [[ "$idx" =~ ^0+([0-9]+)$ ]]; then idx_in="${BASH_REMATCH[1]}"; fi
+  local payload="3\n$idx_in\n"
   case "$mproto" in tuicv5|hysteria2) payload+="y\n" ;; esac
   payload+="\n0\n"
 

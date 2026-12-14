@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# =============================================================
+# check_preset_install.sh —— install-preset.sh 的契约门禁（契约 §8 + §9.4）
+#
+# 纯 bash（JSON 解析用 python3，因为契约 ④ 要求"可被 python json.loads 解析"，
+# 这条断言本身就得以 python 的解析器为准）。
+#
+# 为什么要有它：
+#   install-preset.sh 是**给机器调**的入口（PCC 直接 json.loads(stdout)）。
+#   它最危险的失败不是"建不出节点"，而是"参数没生效却报成功"——
+#   例如 --tier 被静默忽略、--json 混进一行人类日志、失败却退 0。
+#   这些用眼睛看不出来，所以每条都钉成断言。
+#
+# 用法（在**装了 mihomo 服务端**的机器上，repo 根执行）：
+#   bash tools/check_preset_install.sh
+#   环境变量：
+#     KERNEL_ROOT=<安装根>   默认 = 本脚本所在仓库根
+#     PRESET_CHK_PORT=<端口> 指定测试端口（默认自动找一个空闲且未被片段占用的）
+#     PRESET_CHK_KEEP=1      失败时保留测试节点（默认删）
+#
+# 它会**真的建节点再删掉**：这是唯一能验"幂等"和"失败路径"的方式。
+# 测试用的 tag 前缀是 pccchk，与生产前缀 pcc 分开，便于识别与清理。
+#
+# 退出码：0 全绿 / 1 有断言失败 / 2 环境不满足（没安装内核）
+# =============================================================
+set -uo pipefail
+
+KROOT="${KERNEL_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+IP="$KROOT/install-preset.sh"
+KCTL="$KROOT/kctl.sh"
+CONFD="$KROOT/conf/config.d"
+TAGP="pccchk"
+KEEP="${PRESET_CHK_KEEP:-0}"
+
+RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; CYAN=$'\e[36m'; RESET=$'\e[0m'
+pass=0; fail=0
+ok()   { printf "  ${GREEN}✅ %s${RESET}\n" "$1"; pass=$((pass + 1)); }
+bad()  { printf "  ${RED}❌ %s${RESET}\n" "$1"; fail=$((fail + 1)); }
+skip() { printf "  ${YELLOW}⏭  %s（跳过）${RESET}\n" "$1"; }
+note() { printf "  ${CYAN}·${RESET} %s\n" "$1"; }
+
+# ---------------- 环境前置 ----------------
+printf "\n${CYAN}═══ install-preset.sh 契约门禁（§8）═══${RESET}\n\n"
+[[ -f "$IP" ]]   || { printf "${RED}找不到 %s${RESET}\n" "$IP"; exit 2; }
+[[ -f "$KCTL" ]] || { printf "${RED}找不到 %s（这台机器没装服务端？）${RESET}\n" "$KCTL"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { printf "${RED}需要 python3${RESET}\n"; exit 2; }
+note "安装根: $KROOT"
+
+TMPD="$(mktemp -d)"
+CREATED_FRAGS=()
+cleanup() {
+    local f stem
+    for f in ${CREATED_FRAGS[@]+"${CREATED_FRAGS[@]}"}; do
+        stem="$(basename "$f" .yaml)"
+        if [[ "$KEEP" == "1" && "$fail" != "0" ]]; then
+            printf "  ${YELLOW}!${RESET} 保留测试节点 %s（PRESET_CHK_KEEP=1）\n" "$stem"
+            continue
+        fi
+        timeout 180 bash "$KCTL" server node remove --name "$stem" --json >/dev/null 2>&1 \
+            && printf "  ${CYAN}·${RESET} 已删除测试节点 %s\n" "$stem" \
+            || printf "  ${YELLOW}!${RESET} 删除测试节点失败，请手工处理: %s\n" "$stem"
+    done
+    rm -rf "$TMPD"
+}
+trap cleanup EXIT
+
+jget() {  # $1=json 文本 $2=路径(a/b/c)
+    printf '%s' "$1" | python3 -c '
+import json, sys
+path = [x for x in sys.argv[1].split("/") if x]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(9)
+for k in path:
+    if isinstance(d, dict):
+        if k not in d:
+            raise SystemExit(8)
+        d = d[k]
+    elif isinstance(d, list):
+        try:
+            d = d[int(k)]
+        except Exception:
+            raise SystemExit(8)
+    else:
+        raise SystemExit(8)
+if isinstance(d, bool):
+    print("true" if d else "false")
+elif d is None:
+    raise SystemExit(7)
+elif isinstance(d, (list, tuple)):
+    for x in d:
+        print(x)
+else:
+    print(d)
+' "$2" 2>/dev/null
+}
+
+json_ok() {  # stdin=文本 → 0=能被 json.loads
+    python3 -c 'import json,sys; json.loads(sys.stdin.read())' >/dev/null 2>&1
+}
+
+port_used() {  # $1=端口 ; 0=已被监听或被片段声明
+    local p="$1" f
+    ss -tulnH 2>/dev/null | grep -qE "[:.]${p}[[:space:]]" && return 0
+    shopt -s nullglob
+    for f in "$CONFD"/*.yaml; do
+        awk -v p="$p" '
+            /^[[:space:]]*port:[[:space:]]*/ {
+                v=$2; gsub(/["\047]/, "", v)
+                if (v == p) found=1
+                if (v ~ /^[0-9]+-[0-9]+$/) { split(v,a,"-"); if (a[1] <= p && p <= a[2]) found=1 }
+            }
+            END { exit(found ? 0 : 1) }' "$f" && { shopt -u nullglob; return 0; }
+    done
+    shopt -u nullglob
+    return 1
+}
+
+free_port() {  # 找一个空闲且不被任何片段声明的端口
+    local p="${PRESET_CHK_PORT:-}"
+    if [[ -n "$p" ]] && ! port_used "$p"; then printf '%s' "$p"; return 0; fi
+    for p in $(seq 37100 37200); do
+        port_used "$p" || { printf '%s' "$p"; return 0; }
+    done
+    return 1
+}
+
+frag_count() { shopt -s nullglob; local a=("$CONFD"/*.yaml); shopt -u nullglob; printf '%s' "${#a[@]}"; }
+conf_mtime() { stat -c '%Y' "$KROOT/conf/config.yaml" 2>/dev/null || printf '0'; }
+unit_stamp() {  # 服务启动时间戳：被 reload/restart 过就会变
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl show mihomo -p ExecMainStartTimestamp,ActiveEnterTimestamp 2>/dev/null | tr '\n' ' '
+    fi
+}
+
+# ---------------- ① --help 退 0 ----------------
+h_out="$(bash "$IP" --help 2>"$TMPD/h.err")"; h_rc=$?
+if (( h_rc == 0 )) && grep -q 'install-preset' <<< "$h_out"; then
+    ok "① --help 退出码 0 且打印用法"
+else
+    bad "① --help 退出码应为 0（实际 $h_rc）"
+fi
+
+# ---------------- ② 未知参数退 2 ----------------
+u_out="$(bash "$IP" --no-such-flag --json 2>"$TMPD/u.err")"; u_rc=$?
+if (( u_rc == 2 )) && grep -q 'unknown arg: --no-such-flag' "$TMPD/u.err"; then
+    ok "② 未知参数退 2，stderr 有 'unknown arg: --no-such-flag'"
+else
+    bad "② 未知参数应退 2 且 stderr 写 unknown arg（实际 rc=$u_rc）"
+fi
+if printf '%s' "$u_out" | json_ok; then
+    if [[ "$(jget "$u_out" ok)" == "false" ]]; then
+        ok "②b 未知参数 --json 给了 ok:false 的错误信封"
+    else
+        bad "②b 未知参数错误信封的 ok 应为 false"
+    fi
+else
+    bad "②b 未知参数的 --json 输出不是合法 JSON"
+fi
+
+# ---------------- ③ --dry-run 不产生文件 / 不重启 ----------------
+before_n="$(frag_count)"; before_m="$(conf_mtime)"; before_u="$(unit_stamp)"
+d_out="$(bash "$IP" --dry-run --proto vless 2>"$TMPD/d.err")"; d_rc=$?
+after_n="$(frag_count)"; after_m="$(conf_mtime)"; after_u="$(unit_stamp)"
+if (( d_rc == 0 )); then
+    if [[ "$before_n" == "$after_n" && "$before_m" == "$after_m" && "$before_u" == "$after_u" ]]; then
+        ok "③ --dry-run 退 0，片段数/config.yaml 修改时间/服务启动时间都没变"
+    else
+        bad "③ --dry-run 动了东西（片段 $before_n→$after_n, config.yaml mtime $before_m→$after_m, unit ${before_u:0:24}→${after_u:0:24}）"
+    fi
+    if grep -q '协议名 → 实际档位' <<< "$d_out"; then
+        ok "③b --dry-run 打印了「协议名 → 实际档位」对照"
+    else
+        bad "③b --dry-run 没打印协议名→档位对照（任务书要求）"
+    fi
+else
+    bad "③ --dry-run 应退 0（实际 $d_rc）"
+fi
+
+# ---------------- ④ --json 可被 python json.loads 解析 ----------------
+j_out="$(bash "$IP" --dry-run --json 2>"$TMPD/j.err")"; j_rc=$?
+if (( j_rc == 0 )) && printf '%s' "$j_out" | json_ok; then
+    if [[ "$(jget "$j_out" meta/schema)" == "1" ]] && [[ "$(jget "$j_out" ok)" == "true" ]]; then
+        ok "④ --json 是单个合法 JSON 对象，meta.schema=1，ok=true"
+    else
+        bad "④ --json 信封缺 meta.schema=1 或 ok=true"
+    fi
+    # stdout 只能有 JSON：多一行人类日志就会让 PCC 解析失败
+    if [[ "$(grep -c '^{' <<< "$j_out")" == "1" ]]; then
+        ok "④b --json 的 stdout 恰好一行 JSON（人类日志全在 stderr）"
+    else
+        bad "④b --json 的 stdout 不止一个 JSON 对象"
+    fi
+else
+    bad "④ --json 输出不是合法 JSON（rc=$j_rc）"
+fi
+
+# ---------------- ⑤ 优先级：CLI > -f > defaults.conf ----------------
+# 用 awk 自己取首个并 exit：不要 `sed ... | head -1`（pipefail 下 head 早退
+# 会让 sed 吃 SIGPIPE 141，而 gate 抓的正是这个形状）
+DEF_TIER="$(awk -F= '$1=="TIER"{print $2; exit}' "$KROOT/presets/defaults.conf" 2>/dev/null)"
+case "$DEF_TIER" in
+    public) F_TIER=loopback ;;
+    *)      F_TIER=public ;;
+esac
+printf 'TIER=%s\nTAG_PREFIX=pccf\n' "$F_TIER" > "$TMPD/d1.conf"
+r1="$(bash "$IP" -f "$TMPD/d1.conf" --dry-run --json 2>/dev/null)"
+if [[ "$(jget "$r1" data/tier)" == "$F_TIER" ]]; then
+    ok "⑤ -f 文件覆盖 presets/defaults.conf（TIER: ${DEF_TIER:-未设} → $F_TIER）"
+else
+    bad "⑤ -f 文件没覆盖默认值（期望 $F_TIER，实际 '$(jget "$r1" data/tier)'）"
+fi
+r2="$(bash "$IP" -f "$TMPD/d1.conf" --tier loopback --dry-run --json 2>/dev/null)"
+if [[ "$(jget "$r2" data/tier)" == "loopback" ]]; then
+    ok "⑤b 命令行覆盖 -f（--tier loopback 压过文件里的 $F_TIER）"
+else
+    bad "⑤b 命令行没压过 -f 文件（实际 '$(jget "$r2" data/tier)'）"
+fi
+r3="$(bash "$IP" -f "$TMPD/d1.conf" --tag-prefix cliwin --dry-run --json 2>/dev/null)"
+if [[ "$(jget "$r3" data/tag_prefix)" == "cliwin" ]] && [[ "$(jget "$r3" data/tier)" == "$F_TIER" ]]; then
+    ok "⑤c 同一文件里 TAG_PREFIX 生效且 TIER 仍取自 -f（逐键独立覆盖）"
+else
+    bad "⑤c 逐键覆盖不对（tag_prefix='$(jget "$r3" data/tag_prefix)' tier='$(jget "$r3" data/tier)'）"
+fi
+
+# ---------------- ⑥ 幂等：连跑两次，数目不变且 reused=true ----------------
+TPORT="$(free_port)"
+if [[ -z "$TPORT" ]]; then
+    bad "⑥ 找不到空闲端口，无法测幂等"
+else
+    n0="$(frag_count)"
+    o1="$(bash "$IP" --proto vless --port "$TPORT" --tag-prefix "$TAGP" --json 2>"$TMPD/o1.err")"; rc1=$?
+    frag1="$(jget "$o1" data/nodes/0/config)"
+    [[ -n "$frag1" ]] && CREATED_FRAGS+=("$frag1")
+    n1="$(frag_count)"
+    o2="$(bash "$IP" --proto vless --port "$TPORT" --tag-prefix "$TAGP" --json 2>"$TMPD/o2.err")"; rc2=$?
+    n2="$(frag_count)"
+    if (( rc1 == 0 )) && (( rc2 == 0 )) && [[ "$n1" == "$n2" ]]; then
+        ok "⑥ 连跑两次片段数不变（$n0 → $n1 → $n2）"
+    else
+        bad "⑥ 幂等失败（rc1=$rc1 rc2=$rc2 片段数 $n0→$n1→$n2）"
+    fi
+    if [[ "$(jget "$o2" data/nodes/0/reused)" == "true" ]] \
+       && [[ "$(jget "$o2" data/nodes/0/tag)" == "$(jget "$o1" data/nodes/0/tag)" ]]; then
+        ok "⑥b 第二次 reused=true，tag 与第一次一致（$(jget "$o2" data/nodes/0/tag)）"
+    else
+        bad "⑥b 第二次 reused 应为 true 且 tag 不变（reused='$(jget "$o2" data/nodes/0/reused)' tag='$(jget "$o2" data/nodes/0/tag)'）"
+    fi
+    # 复用不许重新生成凭据：uuid 必须与第一次完全一致
+    if [[ -n "$frag1" && -f "$frag1" ]]; then
+        n1_used="$(jget "$o1" data/nodes/0/reused)"
+        u1="$(awk '/^[[:space:]]*-?[[:space:]]*uuid:/{print $NF; exit}' "$frag1")"
+        u2="$(awk '/^[[:space:]]*-?[[:space:]]*uuid:/{print $NF; exit}' "$frag1" 2>/dev/null)"
+        if [[ "$n1_used" == "false" && -n "$u1" && "$u1" == "$u2" ]]; then
+            ok "⑥c 复用没有重建节点（同一片段、同一 uuid）"
+        else
+            bad "⑥c 复用路径看起来重建了节点（uuid '$u1' vs '$u2'）"
+        fi
+    else
+        skip "⑥c 拿不到片段文件，无法核对 uuid"
+    fi
+fi
+
+# ---------------- ⑦ 失败路径：占用端口 → 退 4 且 ok:false ----------------
+OPORT=""
+while read -r p; do
+    [[ "$p" =~ ^[0-9]+$ ]] || continue
+    (( p >= 1024 && p <= 65535 )) && { OPORT="$p"; break; }
+done < <(ss -tulnH 2>/dev/null | awk '{print $5}' | sed 's/.*[:.]//' | sort -u)
+if [[ -z "$OPORT" ]]; then
+    skip "⑦ 找不到占用中的端口，无法测冲突路径"
+else
+    c_out="$(bash "$IP" --proto vless --port "$OPORT" --tag-prefix "$TAGP" --json 2>/dev/null)"; c_rc=$?
+    if (( c_rc == 4 )) && [[ "$(jget "$c_out" ok)" == "false" ]]; then
+        ok "⑦ 占用端口 $OPORT → 退 4 且 ok:false（code=$(jget "$c_out" code)）"
+    else
+        bad "⑦ 占用端口 $OPORT 应退 4 且 ok:false（实际 rc=$c_rc ok='$(jget "$c_out" ok)' code='$(jget "$c_out" code)'）"
+    fi
+fi
+
+# ---------------- ⑧ 无系统接管（grep 断言）----------------
+# 可执行行 = 去掉整行注释后的内容。只查"命令位"上的调用，避免把
+# "不启动 cloudflared" 这类**说明文字**误判成真的调用了它。
+EXEC_LINES="$(grep -vE '^[[:space:]]*#' "$IP")"
+takeover=""
+for pat in iptables ip6tables ufw firewall-cmd 'nft ' cloudflared 'apt-get install' 'yum install' bashrc; do
+    # 只在**命令位**匹配：行首、; & | ( 之后、$( 之后。
+    # 不能留空分支（那等于"任意位置"），否则 "本脚本不起 cloudflared" 这种
+    # 说明文字会被当成真的调用了它（第一版就是这么误报的）。
+    printf '%s' "$EXEC_LINES" \
+        | grep -nE "(^|[;&|(][[:space:]]*|\\\$\()[[:space:]]*${pat}" >/dev/null \
+        && takeover="$takeover $pat"
+done
+if [[ -z "$takeover" ]]; then
+    ok "⑧ 脚本不在命令位调用 iptables/ufw/nft/firewall-cmd/cloudflared，也不改 bashrc、不装包"
+else
+    bad "⑧ 脚本里出现了不该有的系统接管调用:$takeover"
+fi
+# nginx：只许写/删 pcc-<slug>.conf；整目录恢复（restore 备份）是唯一例外
+nginx_bad="$(grep -nE '(rm|mv)[^#]*NG_CONF' <<< "$EXEC_LINES" | grep -v 'pcc-')"
+if [[ -z "$nginx_bad" ]]; then
+    ok "⑧b nginx 的删除/移动只针对 pcc-<slug>.conf"
+else
+    bad "⑧b 出现对非 pcc- 文件的删除/移动:$nginx_bad"
+fi
+if grep -q 'pcc-managed:' <<< "$EXEC_LINES" && grep -q 'pcc-\$slug.conf' <<< "$EXEC_LINES"; then
+    ok "⑧c 片段带 '# pcc-managed:' 标记，文件名是 pcc-<slug>.conf"
+else
+    bad "⑧c 找不到 pcc-managed 标记或 pcc-<slug>.conf 命名"
+fi
+if bash -n "$IP"; then
+    ok "⑧d bash -n install-preset.sh 通过"
+else
+    bad "⑧d bash -n install-preset.sh 失败"
+fi
+
+# ---------------- 汇总 ----------------
+printf "\n"
+if (( fail == 0 )); then
+    printf "${GREEN}✅ 全部通过（%d 条）${RESET}\n\n" "$pass"
+    exit 0
+fi
+printf "${RED}❌ 失败 %d 条 / 通过 %d 条${RESET}\n\n" "$fail" "$pass"
+exit 1
