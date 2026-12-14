@@ -663,7 +663,10 @@ data = {
     "domain": g("D_DOMAIN") or None,
     "tag_prefix": g("D_TAG") or None,
     "count": int(count_in) if count_in.isdigit() else 1,
-    "created": len([n for n in nodes if not n["reused"] and n["ok"]]),
+    # dry-run 时 created 恒为 0：**什么都没建**，别让调用方把它当已建数量。
+    # 计划数放 planned（dry-run 之外没有意义，故只在 dry-run 里给）。
+    "created": 0 if truthy(g("D_DRY")) else
+               len([n for n in nodes if not n["reused"] and n["ok"]]),
     "reused_count": len([n for n in nodes if n["reused"] and n["ok"]]),
     "failed": len([n for n in nodes if not n["ok"]]),
     "dry_run": truthy(g("D_DRY")),
@@ -673,6 +676,8 @@ data = {
     "cdn": cdn,
     "warnings": allw,
 }
+if truthy(g("D_DRY")):
+    data["planned"] = len(nodes)
 meta = {"schema": 1, "project": "mihomo", "dry_run": truthy(g("D_DRY"))}
 if g("D_VER"):
     meta["project_version"] = g("D_VER")
