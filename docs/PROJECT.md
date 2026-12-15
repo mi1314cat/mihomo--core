@@ -39,6 +39,8 @@
 mihomo--core/
 ├── install.sh          安装器入口（唯一入口，见 §3）
 ├── kctl.sh             给外部调用方（PCC）的 CLI 薄适配层（见 PCC-INTEGRATION.md）
+├── install-preset.sh   无交互预设安装（profile 一整套；根目录分发条目）
+├── presets/            预设真源：defaults.conf（默认值）/ profiles.conf（组合档）
 ├── src/                面板与库 —— 部署到 $SRV_ROOT/src/
 │   ├── server.sh       服务端面板主入口（节点/协议/内核/分享）
 │   ├── client.sh       客户端面板主入口（节点/分组/订阅/服务）
@@ -55,8 +57,9 @@ mihomo--core/
 │   └── share/          分享产物与订阅：share.sh / build_sub.py / share_client.py /
 │                       lan_config.py / lan_server.py / link_check.py
 ├── tools/              仓库内机械校验与工具
-│   ├── check_all.sh    一次跑完全部闸门（当前 19 项）
+│   ├── check_all.sh    一次跑完全部闸门（当前 20 项）
 │   ├── check_*.sh      单项闸门（清单漂移/常量漂移/接线/菜单编号/脱敏/对角线...）
+│   ├── check_preset_install.sh  install-preset 契约门禁（真机建节点再删；未装服务端自动跳过）
 │   ├── git-hooks/pre-push  防"本地过期 main 把远端推回退"（见 §4）
 │   ├── menu_drive.py   驱动交互菜单（PTY）
 │   └── scrub.py        发布前脱敏
@@ -192,7 +195,7 @@ bash install.sh client      # 客户端
 
 | 命令 | 覆盖 | 干净 HEAD 实测 |
 |---|---|---|
-| `bash tools/check_all.sh` | 19 项机械闸门 | **18/19 通过**，见 5.3 |
+| `bash tools/check_all.sh` | 20 项机械闸门 | **19/20 通过**，见 5.3 |
 | `bash tests/test_env.sh` | `env.sh` 读写 + 注入防护 | 通过（rc 0） |
 | `bash tests/test_addr_family.sh` | 产物地址族改写 20 项 | 通过（rc 0） |
 
@@ -201,6 +204,10 @@ bash install.sh client      # 客户端
 `check_menu_ids.sh`、`check_yaml_guard.sh`、`check_interfaces.sh`、
 `check_pipe_early.sh`、`check_naming.sh`、`check_share_products.sh`、`check_diagonal.sh`、
 `check_called_defined.sh`。
+
+其中「预设安装契约」是**可选层**：`check_all.sh` 只在检测到已安装的服务端
+（`$KERNEL_ROOT`，默认 `/root/catmi/mihomo`，含 `kctl.sh` 与 `conf/config.d`）时才跑
+`tools/check_preset_install.sh`，开发工作站/CI 上明确跳过、不算失败。
 
 ### 5.2 干净 HEAD 上**必然失败**（环境依赖，不是回归）
 
@@ -215,10 +222,11 @@ bash install.sh client      # 客户端
 | `tests/test_protocols.py` | **必须带参数**：`<secret文件或config.yaml> <控制器地址> <mixed端口>`；还需要客户端真出网 | 无参直接 `IndexError: list index out of range`（`sys.argv[1]`） |
 | `tests/test_client.sh` | 真客户端根 + 内核 + 出网；`SRC` 默认 `/root/catmi/mihomo-core/src`（**与实际安装根不符**，需 `SRC=` 覆盖） | 找不到路径/内核即失败 |
 | `tests/test_client_lan.sh` | 真客户端机 + `CLI_ROOT=/root/catmi/mihomo-client` | 同上 |
+| `tools/check_preset_install.sh` | 已安装的服务端（`kctl.sh` + `conf/config.d`）；会真建测试节点再删，需要真内核/重载 | 退出码 2：找不到 `kctl.sh`（这台机器没装服务端？） |
 
 ### 5.3 当前 HEAD 上的一条真实红灯
 
-`bash tools/check_all.sh` 在干净 HEAD（`850eb9f`）上 **1/19 未通过**：
+`bash tools/check_all.sh` 在干净 HEAD（`850eb9f`）上 **1/20 未通过**（预置安装契约层自动跳过）：
 
 ```
 ▸ 管道早退  ❌

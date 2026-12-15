@@ -62,6 +62,26 @@ bash /root/catmi/mihomo-client/src/client.sh   # 客户端
 > 直接 `bash src/server.sh` 进面板不会触发自动更新——那条命令不经过
 > `install.sh`。要走自动更新，请从 `install.sh` 进。
 
+### 无交互预设安装
+
+安装根自带 `install-preset.sh` 与 `presets/`，一条命令按档位装一整套
+（PCC / 终端 / CI 用）：
+
+```bash
+bash /root/catmi/mihomo/install-preset.sh --list-profiles
+bash /root/catmi/mihomo/install-preset.sh --profile recommended --dry-run
+bash /root/catmi/mihomo/install-preset.sh --profile recommended
+bash /root/catmi/mihomo/install-preset.sh --profile full --cdn nginx
+```
+
+- 档位：`minimal`（最少能用）/ `recommended`（默认）/ `full`（每协议一档）；
+  组合清单的唯一真源是 `presets/profiles.conf`，`-f 文件` 可临时追加自定义档。
+- `--list-profiles` 只列不装；`--dry-run` 只打印计划、不落盘不重载；
+  `--json` 时 stdout 只有一个 JSON 信封（人类日志全走 stderr）；`--cdn off|argo|nginx`
+  选择 CDN 入口。
+- `--profile` 与 `--preset` / `--proto` 互斥（一个装一整套，一个装单档）；全程不读 stdin。
+- 终端面板对应入口：主菜单 `21`（按预设一键安装）。面板不硬编码档位名，交给脚本校验。
+
 ## 目录
 
 ```
@@ -120,7 +140,7 @@ sudoku 等外部守护进程：
 ## 质量检查
 
 ```bash
-bash tools/check_all.sh    # 13 项: 语法 / 脱敏 / 函数可达 / 档位一致性等
+bash tools/check_all.sh    # 20 项: 语法 / 脱敏 / 函数可达 / 档位一致性等
 ```
 
 新增协议档位或改菜单后跑一遍。涉及"菜单引用了不存在的档位 id"和

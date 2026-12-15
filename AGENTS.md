@@ -13,7 +13,8 @@ bash kctl.sh <命令> --json      # 单行 JSON 信封：{ok,code,message,data,m
 **能力表不许撒谎**：`capabilities.data.commands[X].supported` 必须等于"现在真的能用"，做不到就报 false + reason。
 
 ## 怎么测
-- `bash tools/check_all.sh`（总闸门：19 项）
+- `bash tools/check_all.sh`（总闸门：20 项）
+- `bash tools/check_preset_install.sh`（install-preset 契约门禁：profile / -f / --json / --cdn；**真机**会建测试节点再删，需已安装服务端；`check_all.sh` 里是可选层，未装服务端自动跳过）
 - `bash tests/test_node_params.sh`（create --params 参数面）
 - `bash tests/test_kernel_probe.sh`（内核类型探测）
 - `python3 tests/test_protocols.py <参数>`（协议矩阵，需要客户端参数）

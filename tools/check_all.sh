@@ -342,6 +342,23 @@ run_gate "幽灵函数"     phantom_scan
 # "全仓库的定义"对一遍。
 run_gate "调用有定义"   bash tools/check_called_defined.sh
 
+printf "\n${CYAN}── 预设安装契约（可选层） ──${RESET}\n"
+# install-preset.sh 的契约要**真建节点再删**, 不能在开发工作站/CI 上无条件跑。
+# 与 check_diagonal.sh 的可选层同一个约定: 缺环境明确跳过、不算失败; 真机上必须真跑。
+# 判断"装了服务端"用两个硬标记 (kctl.sh + conf/config.d), 与 kctl.sh 识别服务端根一致。
+# 安装根可用 KERNEL_ROOT 覆盖 (默认 /root/catmi/mihomo)。
+_preset_kroot="${KERNEL_ROOT:-/root/catmi/mihomo}"
+_preset_skip=0
+if [[ ! -f "$_preset_kroot/kctl.sh" || ! -d "$_preset_kroot/conf/config.d" ]]; then
+    _preset_skip=1
+    printf "  ${YELLOW}⊘${RESET} 未发现已安装的服务端 (%s)，预设安装契约本轮跳过（真机上必须真跑）\n" "$_preset_kroot"
+fi
+preset_install_gate() {
+    (( _preset_skip == 1 )) && { printf "⊘ 未安装服务端，跳过\n"; return 0; }
+    KERNEL_ROOT="$_preset_kroot" bash tools/check_preset_install.sh
+}
+run_gate "预设安装契约" preset_install_gate
+
 printf "\n"
 if (( failed )); then
     printf "${RED}═══ %d/%d 项未通过 ═══${RESET}\n" "$failed" "$total"

@@ -1556,6 +1556,31 @@ extra_menu() {
     done
 }
 
+# 无交互预设安装：按 presets/profiles.conf 里的组合，一条命令装一整套。
+#
+# 档位名**不硬编码**在这里 —— 交回 install-preset.sh 校验（--list-profiles /
+# -f 自定义档位都能用），避免与 profiles.conf 形成第二份真源。
+# 不传 --json：这是给人用的菜单，stdout 还会回到菜单循环，机器路径才用 JSON。
+# main_menu 循环末尾已有 pause，这里不要重复 pause。
+preset_install_menu() {
+    local ips="$SRV_ROOT/install-preset.sh"
+    if [[ ! -f "$ips" ]]; then
+        print_warn "找不到 $ips（请重跑 install.sh 把分发文件落到安装根）"
+        return 0
+    fi
+    printf "  档位（回车=recommended；q=取消；可用档位见 --list-profiles）: " >&2
+    local p
+    read -r p || { printf '\n' >&2; print_info "非交互环境 (stdin 已关闭), 已取消"; return 0; }
+    p=$(clean_input "$p")
+    case "$p" in
+        q|Q) return 0 ;;
+        "")  p=recommended ;;
+    esac
+    bash "$ips" --profile "$p" </dev/null
+    local rc=$?
+    (( rc == 0 )) || print_warn "install-preset 退出码 $rc"
+}
+
 main_menu() {
     # 无感自愈: 面板启动时确认"续期后自动同步"在位。
     #
@@ -1611,6 +1636,7 @@ main_menu() {
         ui_sec "其他"
         ui_menu 19 "卸载服务端"
         ui_menu 20 "切换到客户端面板 (装/进另一端)"
+        ui_menu 21 "按预设一键安装 (install-preset · profile 一整套)"
         ui_menu  0 "退出"
         echo >&2
         ui_rule
@@ -1646,6 +1672,7 @@ main_menu() {
             18) sys_info ;;
             19) uninstall_service ;;
             20) switch_side "$SRV_ROOT" ;;
+            21) preset_install_menu ;;
             0|q|Q) exit 0 ;;
             *)  ui_invalid "$c" ;;
         esac
