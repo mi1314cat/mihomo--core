@@ -794,8 +794,12 @@ fi
 _safe_paths="${MIHOMO_SAFE_PATHS:-}"
 if [[ -z "$_safe_paths" ]]; then
     _safe_paths="$INSTALL_DIR/conf"
+    # ★ 无条件写进白名单（2026-12-15 RN P1-1）：以前是 [[ -d ]] 才加，而
+    #   PCC 的证书目录是在"一键部署"时才创建的 —— 新装那一刻目录还不存在，
+    #   单元里就只有 conf，之后部署的 TLS 节点全部被 SAFE_PATHS 拒掉。
+    #   不存在的路径作为白名单项无害；只要 deploy 之后目录出现就能用。
     for _c in /var/lib/proxy-control-center/certs /var/lib/pcc-client/certs; do
-        [[ -d "$_c" ]] && _safe_paths="$_safe_paths:$_c"
+        _safe_paths="$_safe_paths:$_c"
     done
 fi
 cat > "$SERVICE_FILE" <<EOF
