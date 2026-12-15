@@ -156,6 +156,33 @@ _m_kctl_install_from() {  # $1=源文件  $2=安装根
     return 0
 }
 
+# 仓库根其它分发文件 (install-preset.sh / presets/ / tools/) 的原子落地。
+# 与 install.sh 的 _root_entry_* 同一套白名单/约定: 同目录临时文件 + 语法检查 +
+# chmod + mv; 失败保留旧版本。kctl.sh 仍走上面的专用落地器。
+_m_root_entry_allowed() {
+    case "$1" in
+        install-preset.sh|presets/defaults.conf|presets/profiles.conf|tools/check_preset_install.sh) return 0 ;;
+    esac
+    return 1
+}
+
+_m_root_entry_install_from() {  # $1=源文件  $2=安装根  $3=相对路径
+    local src="$1" root="$2" rel="$3" dest tmp mode
+    [[ -f "$src" ]] || return 1
+    case "$rel" in
+        *.sh) bash -n "$src" 2>/dev/null \
+                  || { print_warn "$rel 语法检查未通过, 保留旧版本"; return 1; } ;;
+    esac
+    dest="$root/$rel"
+    case "$rel" in *.sh) mode=755 ;; *) mode=644 ;; esac
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || return 1
+    tmp="$(dirname "$dest")/.$(basename "$dest").new.$$"
+    cp -f "$src" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    chmod "$mode" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$dest" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
 # 从 GitHub 重新拉一遍面板文件。
 #
 # 不走 git: 现场安装的机器大多没有 .git (install.sh 是 curl 下来解包的),
@@ -202,8 +229,10 @@ core_update_scripts() {
             "src/conf/all.sh" "src/conf/XRevise.sh" "src/conf/nginx_apply.py"
             "src/share/share.sh" "src/share/share_client.py" "src/share/lan_config.py" "src/share/lan_server.py" "src/share/build_sub.py" "src/share/link_check.py"
             "src/core_install.sh" "src/server.sh" "src/client.sh" "src/VERSION"
-            # 仓库根的分发文件 (装在安装根, 不在 src/ 下) —— 与清单最后一条对应
+            # 仓库根的分发文件 (装在安装根, 不在 src/ 下) —— 与清单最后条目对应
             "kctl.sh"
+            "install-preset.sh" "presets/defaults.conf" "presets/profiles.conf"
+            "tools/check_preset_install.sh"
         )
     fi
 
@@ -216,6 +245,11 @@ core_update_scripts() {
     if m_fetch_tarball "$tmp/.tb"; then tb="$tmp/.tb"; fi
 
     for f in "${files[@]}"; do
+        # 根条目白名单: 清单里混进未知的顶层路径就忽略, 不随手写到安装根。
+        if [[ "$f" != src/* && "$f" != "kctl.sh" ]] && ! _m_root_entry_allowed "$f"; then
+            print_warn "忽略未登记的根目录条目: $f"
+            continue
+        fi
         mkdir -p "$tmp/$(dirname "$f")"
         if [[ -n "$tb" && -f "$tb/$f" ]]; then
             cp -f "$tb/$f" "$tmp/$f" 2>/dev/null && { n=$((n + 1)); continue; }
@@ -225,10 +259,10 @@ core_update_scripts() {
             printf "\r  已拉取 $n/${#files[@]}" >&2
         else
             printf "\n" >&2
-            # kctl.sh 是可选的: 镜像上还没有它时不该把整次"更新脚本"判死,
-            # 否则老镜像上用户连面板文件都更不了 (它坏了只影响 CLI 通道)。
-            if [[ "$f" == "kctl.sh" ]]; then
-                print_warn "kctl.sh 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+            # 根条目 (kctl.sh / install-preset.sh / presets/ / tools/) 是可选的:
+            # 镜像上还没有它时不该把整次"更新脚本"判死 (已安装的旧版本原样保留)。
+            if [[ "$f" == "kctl.sh" || "$f" != src/* ]]; then
+                print_warn "$f 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
                 continue
             fi
             print_error "下载失败: $f"
@@ -240,10 +274,17 @@ core_update_scripts() {
 
     # 全部下完才覆盖 —— 避免失败时面板变成半新半旧
     for f in "${files[@]}"; do
-        [[ -f "$tmp/$f" ]] || continue          # 只有 kctl.sh 可能走到这里 (见上)
+        [[ -f "$tmp/$f" ]] || continue          # 根条目取不到时可能走到这里 (见上)
         # kctl.sh 装在安装根, 覆盖必须原子: 先临时文件 + mv, 失败保留旧版本。
         if [[ "$f" == "kctl.sh" ]]; then
             _m_kctl_install_from "$tmp/$f" "$root" || print_warn "kctl.sh 未更新, 保留旧版本"
+            continue
+        fi
+        # 其它根条目同样不在 src/ 下, 按同一套原子落地; 失败只 warn。
+        if [[ "$f" != src/* ]]; then
+            _m_root_entry_allowed "$f" || continue
+            _m_root_entry_install_from "$tmp/$f" "$root" "$f" \
+                || print_warn "$f 未更新, 保留旧版本"
             continue
         fi
         mkdir -p "$root/$(dirname "$f")"
@@ -464,6 +505,18 @@ m_fetch_tarball() {  # <目标目录>  (成功返回 0, 解出 <dst>/src/...)
                     # 这里的 $dst 恒为临时目录, 直接拷贝即可; 落地的原子性由
                     # _m_kctl_install_from 负责。
                     [[ -f "$top/kctl.sh" ]] && cp -f "$top/kctl.sh" "$dst/kctl.sh" 2>/dev/null
+                    # 其它根目录条目 (install-preset.sh / presets/ / tools/) 按清单
+                    # 一起拿出来, 落在临时目录里; 原子落地由调用方负责。
+                    local _line
+                    while IFS= read -r _line; do
+                        _line="${_line%%#*}"
+                        _line="$(printf '%s' "$_line" | tr -d '[:space:]')"
+                        case "$_line" in ""|src/*|kctl.sh) continue ;; esac
+                        _m_root_entry_allowed "$_line" || continue
+                        [[ -f "$top/$_line" ]] || continue
+                        mkdir -p "$dst/$(dirname "$_line")" 2>/dev/null
+                        cp -f "$top/$_line" "$dst/$_line" 2>/dev/null || true
+                    done < "$top/src/manifest.txt"
                     rm -rf "$ex" "$tmp"
                     return 0
                 fi

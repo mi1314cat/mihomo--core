@@ -41,6 +41,13 @@ actual+=("src/core_install.sh" "src/server.sh" "src/client.sh")
 # 不登记在这里, "新增文件忘了登记" 那一节就永远看不见它 —— V-00 正是这个形状:
 # kctl.sh 在仓库根、不在清单里, 于是全新安装和自动更新都漏下它。
 actual+=("kctl.sh")
+# 无交互预设安装的根目录条目 —— 同样装在安装根, 必须出现在清单里, 否则
+# 全新安装/自动更新会漏下它们 (install-preset.sh 不存在 = PCC 按预设安装落不了地)。
+actual+=("install-preset.sh" "tools/check_preset_install.sh")
+# presets/ 下的每个文件都要分发 (整目录概念): 逐个扫, 新增了忘登记也会被抓到。
+for f in presets/*; do
+    [[ -f "$f" ]] && actual+=("$f")
+done
 
 rc=0
 
@@ -84,11 +91,13 @@ check_list_against_manifest() {
         line="${line%%#*}"
         line="$(printf '%s' "$line" | tr -d '[:space:]')"
         [[ -n "$line" ]] && got+=("$line")
-    # 只取形如 src/... 的路径, 以及清单允许的**根目录条目** (当前只有 kctl.sh)
+    # 只取形如 src/... 的路径, 以及清单允许的**根目录条目** (kctl.sh 与无交互
+    # 预设安装的 install-preset.sh / presets/*.conf / tools/check_preset_install.sh)
     # —— 否则会把上面"读清单"那段代码里的 $tmp/manifest.txt、$(printf ...)
     # 之类也当成清单条目。根条目按白名单精确匹配, 不放开任意顶层文件名。
     done < <(sed -n "/${startpat}/,/^[[:space:]]*)/p" "$file" \
-             | grep -oE '"[^"]+"' | tr -d '"' | grep -E '^src/|^kctl\.sh$')
+             | grep -oE '"[^"]+"' | tr -d '"' \
+             | grep -E '^src/|^kctl\.sh$|^install-preset\.sh$|^presets/[^/]+$|^tools/check_preset_install\.sh$')
     if [[ ${#got[@]} -eq 0 ]]; then
         echo "  ⚠  $label: 没解析到清单 (结构变了? 请同步更新本检查)"
         return 0

@@ -299,8 +299,9 @@ fetch() {  # fetch <远端相对路径> <本地路径>
 
 # ---------- kctl.sh (仓库根的那个文件, 不在 src/ 下) ----------
 #
-# kctl.sh 是 PCC 的 CLI 薄适配层, 也是**唯一装在安装根、而不是 src/ 下**的
-# 分发文件。它不能走上面 fetch() 的通用循环, 原因有三条, 每条都是硬约束:
+# kctl.sh 是 PCC 的 CLI 薄适配层, 也是**最先装在安装根、而不是 src/ 下**的
+# 分发文件 (后面还要加 install-preset.sh / presets/ / tools/check_preset_install.sh,
+# 见 _root_entries 一节)。它不能走上面 fetch() 的通用循环, 原因有三条, 每条都是硬约束:
 #
 #   1) fetch() 第一件事是 `rm -f "$dst"` —— 对 src/ 下的面板文件无所谓
 #      (反正整包/清单失败会 die 重来), 但对 kctl.sh 就是**下载失败先把用户
@@ -345,6 +346,59 @@ _fetch_kctl() {  # $1=安装根
     return 1
 }
 
+# ---------- 仓库根其它分发文件 (install-preset.sh / presets/ / tools/) ----------
+#
+# 这些和 kctl.sh 一样不在 src/ 下, 但不像 kctl 有专门的落地器。统一按根条目
+# 约定: 同目录临时文件 + 语法检查 + chmod + mv; 失败只 warn, 保留旧版本。
+# 白名单与 src/manifest.txt 的根条目、tools/check_manifest.sh 三处一致 ——
+# 不放开任意顶层文件名, 免得清单里混进别的东西就随手写进安装根。
+_root_entry_allowed() {
+    case "$1" in
+        install-preset.sh|presets/defaults.conf|presets/profiles.conf|tools/check_preset_install.sh) return 0 ;;
+    esac
+    return 1
+}
+
+# 备份/回滚用: 根条目的目录粒度清单 (kctl.sh 另有单独的原子落地器, 不在此列)
+_ROOT_DIST_ENTRIES=(install-preset.sh presets tools/check_preset_install.sh)
+
+_root_entry_mode() {
+    case "$1" in
+        *.sh) printf '755' ;;
+        *)    printf '644' ;;
+    esac
+}
+
+_root_entry_install_from() {  # $1=源文件  $2=安装根  $3=相对路径
+    local src="$1" root="$2" rel="$3" dest tmp mode
+    [[ -f "$src" ]] || return 1
+    case "$rel" in
+        *.sh) bash -n "$src" 2>/dev/null \
+                  || { warn "$rel 语法检查未通过, 保留旧版本"; return 1; } ;;
+    esac
+    dest="$root/$rel"
+    mode="$(_root_entry_mode "$rel")"
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || return 1
+    tmp="$(dirname "$dest")/.$(basename "$dest").new.$$"
+    cp -f "$src" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    chmod "$mode" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$dest" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# 从清单里取出根目录条目 (不以 src/ 开头、且不是 kctl.sh —— kctl 有专门落地器)。
+_list_root_entries() {  # $1=manifest 路径
+    local line
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        line="$(printf '%s' "$line" | tr -d '[:space:]')"
+        case "$line" in
+            ""|src/*|"$KCTL_FILE") continue ;;
+        esac
+        _root_entry_allowed "$line" && printf '%s\n' "$line"
+    done < "$1"
+}
+
 # 整包下载: 一次 tar.gz 拿全部 src/, 替代"逐个 raw 下 40+ 个文件"。
 fetch_tarball() { # <目标根目录>
     local dst="$1" url tmp ex top
@@ -366,6 +420,14 @@ fetch_tarball() { # <目标根目录>
                     if [[ -f "$top/kctl.sh" ]]; then
                         cp -f "$top/kctl.sh" "$dst/.$KCTL_FILE.staged" 2>/dev/null || true
                     fi
+                    # 清单里的其它根条目同样先暂存, 由调用方原子落地。不硬编码
+                    # 文件名: 清单是唯一真源, 新增根条目时这里自动跟上。
+                    rm -rf "$dst/.rootdist.staged" 2>/dev/null
+                    while IFS= read -r rel; do
+                        [[ -n "$rel" && -f "$top/$rel" ]] || continue
+                        mkdir -p "$dst/.rootdist.staged/$(dirname "$rel")" 2>/dev/null || true
+                        cp -f "$top/$rel" "$dst/.rootdist.staged/$rel" 2>/dev/null || true
+                    done < <(_list_root_entries "$top/src/manifest.txt")
                     rm -rf "$ex" "$tmp"
                     return 0
                 fi
@@ -408,8 +470,10 @@ _FALLBACK_FILES=(
     "src/share/build_sub.py" "src/share/link_check.py" "src/share/share.sh" "src/share/share_client.py" "src/share/lan_config.py" "src/share/lan_server.py"
     "src/core_install.sh" "src/server.sh" "src/client.sh"
     "src/VERSION"
-    # 仓库根的分发文件 (装在安装根, 不在 src/ 下) —— 见 _fetch_kctl
+    # 仓库根的分发文件 (装在安装根, 不在 src/ 下) —— 见 _fetch_kctl / 根条目
     "kctl.sh"
+    "install-preset.sh" "presets/defaults.conf" "presets/profiles.conf"
+    "tools/check_preset_install.sh"
 )
 
 fetch_repo() {  # 把面板需要的文件拉到本地
@@ -431,6 +495,17 @@ fetch_repo() {  # 把面板需要的文件拉到本地
         else
             # 旧版本的整包里没有 kctl.sh (或者包来自缓存镜像): 再按单文件试一次。
             _fetch_kctl "$base" || true
+        fi
+        # 清单里的其它根条目 (install-preset.sh / presets/ / tools/) 从暂存区
+        # 原子落地。旧整包没有这些条目时跳过, 保留旧版本。
+        if [[ -d "$base/.rootdist.staged" ]]; then
+            local rel
+            while IFS= read -r rel; do
+                _root_entry_allowed "$rel" || continue
+                _root_entry_install_from "$base/.rootdist.staged/$rel" "$base" "$rel" \
+                    || warn "$rel 安装失败, 已安装的旧版本原样保留"
+            done < <(cd "$base/.rootdist.staged" && find . -type f -print | sed 's|^\./||')
+            rm -rf "$base/.rootdist.staged"
         fi
         ok "面板文件已就绪 ($base/src, 整包下载)"
         return 0
@@ -457,6 +532,23 @@ fetch_repo() {  # 把面板需要的文件拉到本地
     for f in "${files[@]}"; do
         # kctl.sh 单独装: 它失败只 warn, 而且不能先删旧文件 (见 _fetch_kctl)
         [[ "$f" == "$KCTL_FILE" ]] && continue
+        # 根条目 (不在 src/ 下): 同样不能先删旧文件, 先取到临时文件再原子落地;
+        # 取不到只 warn (清单里的根条目约定)。白名单外的未知条目直接忽略。
+        if [[ "$f" != src/* ]]; then
+            if ! _root_entry_allowed "$f"; then
+                warn "忽略未登记的根目录条目: $f"
+                continue
+            fi
+            local rtmp; rtmp="$(mktemp)"
+            if fetch "$f" "$rtmp" >/dev/null 2>&1; then
+                _root_entry_install_from "$rtmp" "$base" "$f" \
+                    || warn "$f 安装失败, 已安装的旧版本原样保留"
+            else
+                warn "$f 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+            fi
+            rm -f "$rtmp"
+            continue
+        fi
         fetch "$f" "$base/$f" || { err "下载失败: $f"; return 1; }
     done
     chmod +x "$base/src/core_install.sh" 2>/dev/null
@@ -596,6 +688,16 @@ fetch_soft() {
         # cmp 与落地都按"清单条目 --> $tmp/<条目>" 取值, 少了它就会被判成
         # "kctl.sh 不存在" 而永远不更新 (同 manifest.txt 那个坑)。
         [[ -f "$tmp/.$KCTL_FILE.staged" ]] && mv -f "$tmp/.$KCTL_FILE.staged" "$tmp/$KCTL_FILE"
+        # 其它根条目同样归位到 $tmp/<条目> —— 比对与落地都按这个路径取值。
+        if [[ -d "$tmp/.rootdist.staged" ]]; then
+            local rel
+            while IFS= read -r rel; do
+                _root_entry_allowed "$rel" || continue
+                mkdir -p "$tmp/$(dirname "$rel")" 2>/dev/null
+                cp -f "$tmp/.rootdist.staged/$rel" "$tmp/$rel" 2>/dev/null || true
+            done < <(cd "$tmp/.rootdist.staged" && find . -type f -print | sed 's|^\./||')
+            rm -rf "$tmp/.rootdist.staged"
+        fi
         printf '%s\n' "$tmp"
         return 0
     fi
@@ -611,12 +713,18 @@ fetch_soft() {
     (( ${#files[@]} > 0 )) || { rm -rf "$tmp"; return 2; }
 
     for f in "${files[@]}"; do
+        # 白名单外的根条目 (不以 src/ 开头) 直接忽略; kctl 单独拉。
+        if [[ "$f" != src/* && "$f" != "$KCTL_FILE" ]] && ! _root_entry_allowed "$f"; then
+            warn "忽略未登记的根目录条目: $f"
+            continue
+        fi
         mkdir -p "$tmp/$(dirname "$f")"
         if ! fetch "$f" "$tmp/$f" >/dev/null 2>&1; then
-            # kctl.sh 是可选的: 拉不到就跳过这一个文件, 不要把整次更新判成失败
-            # (除此之外的面板文件仍然保持"缺一个就整体不更新"的老规矩)。
-            if [[ "$f" == "$KCTL_FILE" ]]; then
-                warn "$KCTL_FILE 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
+            # 根条目 (kctl.sh / install-preset.sh / presets/ / tools/) 是可选的:
+            # 拉不到就跳过这一个文件, 不要把整次更新判成失败 (已安装的旧版本
+            # 原样保留)。src/ 下的面板文件仍然保持"缺一个就整体不更新"的老规矩。
+            if [[ "$f" == "$KCTL_FILE" || "$f" != src/* ]]; then
+                warn "$f 拉取失败, 本次跳过 (已安装的旧版本原样保留)"
                 rm -f "$tmp/$f"
                 continue
             fi
@@ -637,6 +745,13 @@ backup_scripts() {
     cp -rf "$root/src" "$b/" 2>/dev/null
     # kctl.sh 不在 src/ 下 —— 只备份 src 就等于"它永远不会被回滚"。
     [[ -f "$root/$KCTL_FILE" ]] && cp -f "$root/$KCTL_FILE" "$b/" 2>/dev/null
+    # 无交互预设安装的根分发文件同样不在 src/ 下, 一起备份。
+    local rel
+    for rel in "${_ROOT_DIST_ENTRIES[@]}"; do
+        [[ -e "$root/$rel" ]] || continue
+        mkdir -p "$b/$(dirname "$rel")" 2>/dev/null || continue
+        cp -rf "$root/$rel" "$b/$(dirname "$rel")/" 2>/dev/null
+    done
     printf '%s' "$b"
 }
 
@@ -647,6 +762,12 @@ restore_scripts() {
     if [[ -f "$b/$KCTL_FILE" ]]; then
         cp -f "$b/$KCTL_FILE" "$root/$KCTL_FILE" 2>/dev/null && chmod "$KCTL_MODE" "$root/$KCTL_FILE" 2>/dev/null
     fi
+    local rel
+    for rel in "${_ROOT_DIST_ENTRIES[@]}"; do
+        [[ -e "$b/$rel" ]] || continue
+        mkdir -p "$root/$(dirname "$rel")" 2>/dev/null || continue
+        cp -rf "$b/$rel" "$root/$(dirname "$rel")/" 2>/dev/null
+    done
     return 0
 }
 
@@ -660,6 +781,11 @@ scripts_sane() {
     done
     # kctl.sh 也是 bash 脚本, 同样要过闸 —— 它坏了 CLI 通道就整条不可用。
     [[ -f "$root/$KCTL_FILE" ]] && { bash -n "$root/$KCTL_FILE" 2>/dev/null || return 1; }
+    # 根分发的可执行脚本 (install-preset.sh / tools/check_preset_install.sh)
+    for f in "$root/install-preset.sh" "$root/tools/check_preset_install.sh"; do
+        [[ -f "$f" ]] || continue
+        bash -n "$f" 2>/dev/null || return 1
+    done
     local py
     for py in "$root"/src/lib/*.py "$root"/src/conf/*.py "$root"/src/share/*.py; do
         [[ -f "$py" ]] || continue
@@ -733,6 +859,18 @@ auto_update() {
         _kctl_install_from "$tmp/$KCTL_FILE" "$root" \
             || warn "$KCTL_FILE 更新失败, 已安装的旧版本原样保留"
     fi
+    # 其它根条目 (install-preset.sh / presets/ / tools/) 同样不在 src/ 下,
+    # 按清单从 $tmp 原子落地; 没取到就保留旧版本 (fetch_soft 已 warn)。
+    local rel
+    while IFS= read -r rel; do
+        rel="${rel%%#*}"
+        rel="$(printf '%s' "$rel" | tr -d '[:space:]')"
+        case "$rel" in ""|src/*|"$KCTL_FILE") continue ;; esac
+        _root_entry_allowed "$rel" || continue
+        [[ -f "$tmp/$rel" ]] || continue
+        _root_entry_install_from "$tmp/$rel" "$root" "$rel" \
+            || warn "$rel 更新失败, 已安装的旧版本原样保留"
+    done < "$tmp/manifest.txt"
     rm -rf "$tmp"
 
     if ! scripts_sane "$root"; then
