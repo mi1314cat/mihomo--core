@@ -2083,13 +2083,36 @@ for _k, _why in (
     if _k not in keys:
         UNSUPPORTED.append(why(_k, _why))
 
+def _m_gen_transport(gid):
+    s = str(gid or "").lower()
+    if "xhttp" in s:
+        return "xhttp"
+    if "grpc" in s:
+        return "grpc"
+    if "ws" in s:
+        return "ws"
+    return "tcp"
+
+
+def _m_gen_security(r):
+    if r.get("reality"):
+        return "reality"
+    if r.get("tls"):
+        return "tls"
+    return "none"
+
+
 presets = []
 for r in rows:
     presets.append({
         "id": r["id"], "label": r["label"],
         # 点预置 = 把 params.preset 设为这个 gen id；PCC 的 applyPreset 只填
-        # 字段表里存在的键，preset 字段下面确实有。
-        "params": {"preset": r["id"]},
+        # 字段表里存在的键，preset 字段下面确实有。transport/security 是
+        # 给 Argo 资格判定的派生提示（不是可写字段）；由 gen id/tls 表现算，
+        # 让 expected() 能判断 ws/xhttp/Reality 是否可挂，不另写白名单。
+        "params": {"preset": r["id"],
+                   "transport": _m_gen_transport(r["id"]),
+                   "security": _m_gen_security(r)},
         "gen": r["id"],
         "listener_type": None,
         "require": {"reality": r["reality"], "tls": r["tls"]},

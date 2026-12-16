@@ -162,8 +162,8 @@ jq_py 'any(p["id"] == "trojan-tls" for p in d["data"]["presets"]) and any(p["id"
 run_kctl 0 "schema vless（presets 断言）" server node schema --proto vless --json
 jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "preset")["default"] == "vless-ws"' \
       "vless: preset 默认 = vless-ws"
-jq_py 'any(p["id"] == "xhttp-cdn" and p["params"] == {"preset": "xhttp-cdn"} for p in d["data"]["presets"])' \
-      "vless: xhttp-cdn 预置带 params.preset"
+jq_py 'any(p["id"] == "xhttp-cdn" and p["params"].get("preset") == "xhttp-cdn" and p["params"].get("transport") == "xhttp" and p["params"].get("security") == "tls" for p in d["data"]["presets"])' \
+      "vless: xhttp-cdn 预置带 params.preset + 传输/安全提示"
 jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "self_sign").get("show_if", {}).get("preset") == ["vless-ws", "xhttp-tls", "xhttp-split"]' \
       "vless: self_sign 只在 tls=1 的预置下显示（CDN 预置隐藏）"
 jq_py 'any(p["id"] == "cdn-v-grpc" and p["requires_env"] == "ALL_CDN_GRPC=1" for p in d["data"]["presets"])' \
