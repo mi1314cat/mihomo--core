@@ -392,13 +392,25 @@ else
     if [[ "$CHK_NG_MODE" == "docker" ]]; then CERTDIR="$CHK_NG_DIR"; fi
     CERTF="$CERTDIR/.pccchk-selftest.crt"
     KEYF="$CERTDIR/.pccchk-selftest.key"
+    CAF="$CERTDIR/.pccchk-ca.pem"
+    CAKEY="$CERTDIR/.pccchk-ca.key"
+    CSRF="$CERTDIR/.pccchk-selftest.csr"
+    # 证书预检要求 CDN 站点证书受信（自签会被拒），所以造 CA + 由它签发的叶子，
+    # 并用 SSL_CERT_FILE 让 openssl verify 信任这个临时 CA。
     if command -v openssl >/dev/null 2>&1 \
-       && openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-            -subj "/CN=pccchk.example" -keyout "$KEYF" -out "$CERTF" >/dev/null 2>&1; then
+       && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -days 2 -subj "/CN=pccchk-ca" -keyout "$CAKEY" -out "$CAF" >/dev/null 2>&1 \
+       && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -subj "/CN=pccchk-selftest.example" -keyout "$KEYF" -out "$CSRF" >/dev/null 2>&1 \
+       && printf 'subjectAltName=DNS:pccchk-selftest.example\n' > "$CERTDIR/.pccchk-ext.cnf" \
+       && openssl x509 -req -in "$CSRF" -CA "$CAF" -CAkey "$CAKEY" -CAcreateserial \
+            -days 1 -extfile "$CERTDIR/.pccchk-ext.cnf" -out "$CERTF" >/dev/null 2>&1; then
         printf 'NGINX_MODE=%s\nNGINX_CERT=%s\nNGINX_KEY=%s\n' "$CHK_NG_MODE" "$CERTF" "$KEYF" > "$TMPD/ng.conf"
         P10="$(free_port)"; P11="$((P10 + 1))"
         BDOM="pccchk-selftest.example"
-        o10="$(bash "$IP" --cdn nginx --domain "$BDOM" --port "$P10" -f "$TMPD/ng.conf" --json 2>"$TMPD/ng10.err")"; r10=$?
+        o10="$(SSL_CERT_FILE="$CAF" bash "$IP" --cdn nginx --domain "$BDOM" --port "$P10" \
+            --cert-path "$CERTF" --key-path "$KEYF" \
+            -f "$TMPD/ng.conf" --json 2>"$TMPD/ng10.err")"; r10=$?
         f10="$(jget "$o10" data/nodes/0/config)"; [[ -n "$f10" ]] && CREATED_FRAGS+=("$f10")
         SLUG="$(jget "$o10" data/cdn/snippet)"
         slug1=""
@@ -420,7 +432,7 @@ else
         printf 'not a certificate\n' > "$BADKEY"
         printf 'NGINX_MODE=%s\nNGINX_CERT=%s\nNGINX_KEY=%s\n' "$CHK_NG_MODE" "$BADKEY" "$KEYF" > "$TMPD/ngbad.conf"
         before_marker="$(grep -c 'pccchk-badcert.example' <<< "$DUMP")"
-        o11="$(bash "$IP" --cdn nginx --domain pccchk-badcert.example --port "$P11" -f "$TMPD/ngbad.conf" --json 2>/dev/null)"; r11=$?
+        o11="$(SSL_CERT_FILE="$CAF" bash "$IP" --cdn nginx --domain pccchk-badcert.example --port "$P11" -f "$TMPD/ngbad.conf" --json 2>/dev/null)"; r11=$?
         f11="$(jget "$o11" data/nodes/0/config)"; [[ -n "$f11" ]] && CREATED_FRAGS+=("$f11")
         badfile="$CHK_NG_DIR/pcc-pccchk-badcert-example.conf"
         [[ -f "$badfile" ]] && bad "⑪ nginx -t 失败后片段仍留在 $badfile"

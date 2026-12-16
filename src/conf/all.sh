@@ -34,6 +34,9 @@
 #   ALL_REALITY_DEST=<域名>    钉死 Reality dest (等价于 --dest); 不设则每次
 #                              从维护中的域名池 (domains.sh) 现取 + 实测
 #   ALL_XHTTP_SPLIT=1          追加一个 "XHTTP 上下行分离" 节点 (双 listener)
+#   ALL_LISTEN_ADDR=<IP>       服务端 listener 的监听地址（默认沿用各档位模板：
+#                              多数 0.0.0.0，snell/mieru/sudoku 为 ::）
+#   M_NODE_TAG_OVERRIDE=<名称> 覆盖 m_node_tag 自动命名（单节点自定义 tag）
 # =============================================================
 set -uo pipefail
 
@@ -764,6 +767,46 @@ with open(frag, "w", encoding="utf-8") as fh:
 PY
 }
 
+# 把服务端片段里 listener 的 `listen:` 改写成指定地址（ALL_LISTEN_ADDR）。
+# 与端口区间同一模式：生成器写完之后按文件改，不往十几个模板里各插一个 if。
+# 只改 listener 片段（客户端产物没有 listen: 行），并且必须**至少命中一行** ——
+# 找不到就返回 1，由 gen() 删掉半份产物并判失败（绝不静默成功）。
+m_apply_listen_addr() {
+    local frag="$1" addr="${ALL_LISTEN_ADDR:-}"
+    [[ -n "$addr" ]] || return 0
+    [[ -f "$frag" ]] || return 1
+    python3 - "$frag" "$addr" <<'PY'
+import ipaddress, re, sys
+frag, addr = sys.argv[1:3]
+try:
+    ipaddress.ip_address(addr)
+except ValueError:
+    sys.stderr.write("ALL_LISTEN_ADDR 不是合法 IP 地址: %s\n" % addr)
+    raise SystemExit(1)
+try:
+    with open(frag, encoding="utf-8") as fh:
+        lines = fh.read().splitlines(True)
+except OSError as e:
+    sys.stderr.write("读不到片段: %s\n" % e)
+    raise SystemExit(1)
+pat = re.compile(r'^(\s*)listen:\s*["\']?[^"\'\s#]+["\']?\s*(?:#.*)?$')
+out, hit = [], 0
+for ln in lines:
+    m = pat.match(ln.rstrip("\n"))
+    if m:
+        out.append('%slisten: "%s"%s' % (m.group(1), addr,
+                                         "\n" if ln.endswith("\n") else ""))
+        hit += 1
+    else:
+        out.append(ln)
+if not hit:
+    sys.stderr.write("片段里没有独立的 `listen:` 行，无法写入监听地址 %s\n" % addr)
+    raise SystemExit(1)
+with open(frag, "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+PY
+}
+
 # 在 vless 的 listener/proxy 条目里插一行会话加密字段。
 # $1=文件 $2=decryption|encryption $3=值
 #   插在 `type: vless` 那一行后面, 缩进跟随同一行（listeners 与 proxies 通用）。
@@ -999,6 +1042,15 @@ gen() {
                 rm -f "$in_file" "$out_file"
                 record "$label" "$port" "失败" \
                     "端口区间 ${ALL_LISTEN_PORT} 未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
+                rm -f "$logf"
+                return
+            }
+        fi
+        if [[ -n "${ALL_LISTEN_ADDR:-}" ]]; then
+            injerr="$(m_apply_listen_addr "$in_file" 2>&1)" || {
+                rm -f "$in_file" "$out_file"
+                record "$label" "$port" "失败" \
+                    "监听地址 ${ALL_LISTEN_ADDR} 未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
                 rm -f "$logf"
                 return
             }
@@ -2459,6 +2511,30 @@ CRT=""; KEY=""; SNI=""
 if [[ "$USE_TLS" == "0" ]]; then
     printf "     ${DIM}--no-tls: 只生成不需要证书的协议${RESET}\n" >&2
     printf "     ${GREEN}[OK]${RESET} 证书: 不使用 ${DIM}(按 --no-tls 要求)${RESET}\n" >&2
+elif [[ -n "${ALL_CERT_FILE:-}" || -n "${ALL_CERT_KEY:-}" ]]; then
+    # 显式证书（install-preset --cert-path/--key-path）：只用这一对，失败即退出，
+    # 绝不回退自签/自动扫描；是否过期/配对/域名由调用方先预检，这里再堵一次。
+    if [[ -z "${ALL_CERT_FILE:-}" || -z "${ALL_CERT_KEY:-}" ]] || \
+       [[ ! -f "$ALL_CERT_FILE" || ! -f "$ALL_CERT_KEY" ]]; then
+        print_error "显式证书/私钥缺失或不成对: ALL_CERT_FILE=$ALL_CERT_FILE ALL_CERT_KEY=$ALL_CERT_KEY"
+        exit 1
+    fi
+    if ! declare -F cert_key_match >/dev/null 2>&1 || ! cert_key_match "$ALL_CERT_FILE" "$ALL_CERT_KEY"; then
+        print_error "显式证书与私钥不配对（SPKI SHA256）：$ALL_CERT_FILE <-> $ALL_CERT_KEY"
+        exit 1
+    fi
+    if declare -F cert_not_expired >/dev/null 2>&1 && ! cert_not_expired "$ALL_CERT_FILE"; then
+        print_error "显式证书已过期: $ALL_CERT_FILE"
+        exit 1
+    fi
+    if [[ "$CERT_MODE" == "self" ]]; then
+        print_error "显式证书与 --self-sign/ALL_CERT_MODE=self 冲突：去掉自签开关"
+        exit 1
+    fi
+    CRT="$ALL_CERT_FILE"; KEY="$ALL_CERT_KEY"
+    SNI="${ALL_CERT_DOMAIN:-$(cert_extract_domain "$CRT" 2>/dev/null)}"
+    CERT_IS_SELF=0
+    printf "     ${GREEN}[OK]${RESET} 证书: %s ${DIM}(显式 ALL_CERT_FILE)${RESET}\n" "${SNI:-$CRT}" >&2
 else
     # 这里已经在函数外, 写 local 会报 "can only be used in a function"
     #
@@ -2744,7 +2820,8 @@ printf '\n' >&2
 printf "  ${BOLD}④ 对外地址${RESET} ${DIM}—— 客户端配置里写的就是这个${RESET}\n" >&2
 # "无需选择" 写法: 一个本来要问、但答案唯一的问题, 直接变成**告知**。
 # 既省一次交互, 又让用户知道"这事脚本想过了, 不是忘了问"。
-printf "     ${GREEN}[OK]${RESET} 服务端监听: 0.0.0.0 ${DIM}(全部网卡, 无需选择)${RESET}\n" >&2
+printf "     ${GREEN}[OK]${RESET} 服务端监听: %s ${DIM}(全部网卡, 无需选择)${RESET}\n" \
+    "${ALL_LISTEN_ADDR:-0.0.0.0}" >&2
 PUBLIC_IP=$(m_server_ip)
 [[ -z "$PUBLIC_IP" ]] && { print_error "拿不到对外地址, 请先在 install_info.env 里设置 PUBLIC_IP"; exit 1; }
 printf "     ${GREEN}✅${RESET} %s\n" "$PUBLIC_IP" >&2

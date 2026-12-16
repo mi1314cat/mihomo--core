@@ -154,9 +154,36 @@ share_service_ensure() {
 _share_api() { python3 "$SHARE_CLIENT" "$@"; }
 
 # 列出 M 自己的分享 (JSON 数组, 创建时间倒序)。可选按 type 过滤。
+#
+# ★ "自己的" 不再等于 provider=mihomo: PCC 也往同一个 provider 建分享
+#   (provider 只是命名空间, 不是所有权)。记录所有权放在 meta.owner:
+#     owner == "mihomo"                     → 本内核新建的
+#     owner 缺失 (旧记录) 且 meta.tag 非空   → 本内核旧实现建的 (兼容)
+#   PCC 的记录 owner=="pcc"; 旧 PCC 记录没有 tag → 一律跳过。
+#   刷新/吊销/列表都只看到自己的记录, 不会改写或误删 PCC 建的分享。
 _share_api_list() {
-    if [[ -n "${1:-}" ]]; then _share_api list --type "$1" 2>/dev/null
-    else _share_api list 2>/dev/null; fi
+    local raw
+    if [[ -n "${1:-}" ]]; then raw=$(_share_api list --type "$1" 2>/dev/null)
+    else raw=$(_share_api list 2>/dev/null); fi
+    [[ -z "$raw" ]] && return 0
+    printf '%s' "$raw" | python3 -c '
+import sys, json
+raw = sys.stdin.read()
+if not raw.strip():
+    raise SystemExit(0)
+try:
+    recs = json.loads(raw)
+except Exception:
+    sys.stdout.write(raw); raise SystemExit(0)
+out = []
+for r in recs:
+    m = r.get("meta") or {}
+    owner = str(m.get("owner") or "")
+    tag = str(m.get("tag") or "")
+    if owner == "mihomo" or (not owner and tag):
+        out.append(r)
+print(json.dumps(out, ensure_ascii=False))
+' 2>/dev/null
 }
 
 _share_status() {   # 输出 中文状态  (入参: 公共服务的记录 JSON)
@@ -279,7 +306,7 @@ share_create() {
     fi
     ttl_s=0; [[ "$hours" -gt 0 ]] && ttl_s=$((hours * 3600))
     local rec
-    rec=$(_share_api create --type node --content-file "$content_file"             --ttl "$ttl_s" --max-uses "$mu" --meta "{\"tag\":\"$TAG\"}" 2>/dev/null)
+    rec=$(_share_api create --type node --content-file "$content_file"             --ttl "$ttl_s" --max-uses "$mu" --meta "{\"tag\":\"$TAG\",\"owner\":\"mihomo\"}" 2>/dev/null)
     rm -f "$content_file"
     tok=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
     if [[ -z "$tok" ]]; then
@@ -598,40 +625,19 @@ share_toggle() {
 share_regen() {
     print_title "重新生成 Token"
     share_pick || return
-    local old="$_SHARE_PICKED" rec="$_SHARE_PICKED_REC"
+    local old="$_SHARE_PICKED"
     printf '重新生成后旧链接立即失效 (404)。确认? (y/N): '
     local c; read -r c
     [[ "$c" =~ ^[yY]$ ]] || { print_info "已取消"; return; }
 
-    # 公共服务没有"改 token"这种操作 —— token 就是主键。
-    # 语义上用「建新的 + 删旧的」等价实现: 旧链接立刻 404, 新链接可用。
-    # 内容/范围/次数上限/有效期全部照搬, 使用次数也一并带过去 (与旧实现的
-    # "改名保留计数" 行为一致)。
-    local f; f=$(mktemp)
-    printf '%s' "$rec" | python3 -c '
-import sys, json
-r = json.load(sys.stdin)
-sys.stdout.write(r.get("content", ""))
-' > "$f"
-    local ttl=0 exp now
-    exp=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("expires_at",0)))' 2>/dev/null)
-    now=$(date +%s)
-    (( exp > now )) && ttl=$((exp - now))
-    local meta maxu used
-    meta=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.dumps(json.load(sys.stdin).get("meta") or {},ensure_ascii=False))' 2>/dev/null)
-    maxu=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("max_uses",0)))' 2>/dev/null)
-    used=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("used_count",0)))' 2>/dev/null)
-
+    # 公共服务现在有原子 rotate: 同一记录原地换 token, content / meta /
+    # 有效期 / 次数 / 已用次数全部原样保留; 旧链接立刻 404.
+    # 旧实现先 GET 取 content 再 create(ttl=0) + delete —— 但单条 GET 的
+    # public_view 不给 content, 且 ttl=0 会把链接变成永久 (已弃用).
     local new
-    new=$(_share_api create --type "$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("type","node"))' 2>/dev/null)" \
-            --content-file "$f" --ttl "$ttl" --max-uses "$maxu" --meta "$meta" 2>/dev/null \
+    new=$(_share_api rotate --token "$old" 2>/dev/null \
           | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
-    rm -f "$f"
-    [[ -n "$new" ]] || { print_error "创建新 token 失败"; return 1; }
-    # 把使用次数带过去 —— 与旧实现 (mv 保留计数) 行为一致
-    (( used > 0 )) && _share_api update --token "$new" --used-count "$used" >/dev/null 2>&1
-    _share_api delete --token "$old" >/dev/null 2>&1 || {
-        print_warn "旧 token 删除失败, 新旧两条同时存在"; }
+    [[ -n "$new" ]] || { print_error "重新生成 token 失败 (公共服务需要支持 /rotate)"; return 1; }
 
     local got
     got=$(_share_api get --token "$new" 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
@@ -748,7 +754,7 @@ share_legacy_migrate() {
         tmp=$(mktemp)
         _share_make_content "$tag" "$tmp" || { rm -f "$tmp"; fail=$((fail+1)); continue; }
         if _share_api create --type node --token "$tok" --content-file "$tmp" \
-              --expires-at "$exp" --max-uses "$maxu" --meta "{\"tag\":\"$tag\"}" >/dev/null 2>&1; then
+              --expires-at "$exp" --max-uses "$maxu" --meta "{\"tag\":\"$tag\",\"owner\":\"mihomo\"}" >/dev/null 2>&1; then
             (( used > 0 )) && _share_api update --token "$tok" --used-count "$used" >/dev/null 2>&1
             [[ "$enabled" == "false" ]] && _share_api update --token "$tok" --enabled false >/dev/null 2>&1
             mv -f "$f" "$f.migrated" 2>/dev/null
@@ -912,7 +918,7 @@ share_gen_tag_auto() {
     ttl_s=$((HOURS * 3600))
     local token
     token=$(_share_api create --type node --content-file "$tmp" --ttl "$ttl_s" \
-                --max-uses "$MU" --meta "{\"tag\":\"$TAG\"}" 2>/dev/null \
+                --max-uses "$MU" --meta "{\"tag\":\"$TAG\",\"owner\":\"mihomo\"}" 2>/dev/null \
             | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
     rm -f "$tmp"
     [[ -n "$token" ]] || { printf '0'; return 1; }

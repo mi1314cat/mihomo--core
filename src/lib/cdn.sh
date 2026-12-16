@@ -307,14 +307,49 @@ cdn_bind_count() {
     printf '%s' "${n:-0}"
 }
 
+# 节点证书是宿主机路径；nginx 在容器里时 ssl 证书路径要用容器内路径。
+# 优先用调用方已探测的 NG_MODE/NG_NAME/NG_MOUNTS；独立调用时只读探测一次。
+_cdn_map_cert_path() {
+    local p="${1:-}" name="${NG_NAME:-}" mounts="${NG_MOUNTS:-}"
+    [[ -n "$p" ]] || return 0
+    if [[ -z "$mounts" ]]; then
+        if [[ "${NG_MODE:-}" == "docker" ]]; then
+            name="${NG_NAME:-nginx}"
+        elif [[ "${NG_MODE:-}" == "host" ]]; then
+            printf '%s' "$p"; return 0
+        elif command -v nginx >/dev/null 2>&1 && [[ -f /etc/nginx/nginx.conf ]]; then
+            printf '%s' "$p"; return 0
+        else
+            name="$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null \
+                    | awk 'tolower($2) ~ /nginx/ {print $1; exit}')"
+        fi
+        [[ -n "$name" ]] || { printf '%s' "$p"; return 0; }
+        mounts="$(docker inspect "$name" --format '{{range .Mounts}}{{.Source}}{{"\t"}}{{.Destination}}{{println}}{{end}}' 2>/dev/null)" || mounts=""
+    fi
+    [[ -n "$mounts" ]] || { printf '%s' "$p"; return 0; }
+    local src dst best_src="" best_dst="" bestlen=0
+    while IFS=$'\t' read -r src dst; do
+        [[ -n "$src" && -n "$dst" ]] || continue
+        if [[ "$p" == "$src"/* && ${#src} -gt $bestlen ]]; then
+            bestlen=${#src}; best_src="$src"; best_dst="$dst"
+        fi
+    done <<< "$mounts"
+    if [[ -n "$best_src" ]]; then
+        printf '%s%s' "$best_dst" "${p#"$best_src"}"
+    else
+        printf '%s' "$p"
+    fi
+}
+
 # =============================================================
 # 四、渲染 location 片段
 #
 # ★ 各级指令与坑全部来自 SB 的实测结论 (cdn.sh:cdn_render_location),
 #   照搬不自己造轮子。逐条保留了原因注释。
 # =============================================================
-cdn_render_location() { # <缩进> <tag> <端口> <传输> <路径> <是否TLS>
+cdn_render_location() { # <缩进> <tag> <端口> <传输> <路径> <是否TLS> [回源证书] [SNI]
     local pad="$1" tag="$2" port="$3" ttype="$4" path="$5" tls="${6:-1}"
+    local origin_cert="${7:-}" origin_sni="${8:-}"
     local loc
 
     printf '%s# ---- %s  (回源 -> 127.0.0.1:%s, %s) ----\n' "$pad" "$tag" "$port" "$ttype"
@@ -396,9 +431,14 @@ cdn_render_location() { # <缩进> <tag> <端口> <传输> <路径> <是否TLS>
             loc="$path"
             [[ "$loc" != /* ]] && loc="/$loc"
             printf '%slocation %s {\n' "$pad" "$loc"
-            # 回源 TLS 的 SNI; Origin CA 不在系统信任库里, 所以不校验
+            # 回源 TLS：必须校验（不再 proxy_ssl_verify off）。自签/Origin CA
+            # 用节点自己的证书作为信任锚，主机名用回源域名。
             printf '%s    proxy_ssl_server_name on;\n' "$pad"
-            printf '%s    proxy_ssl_verify off;\n' "$pad"
+            printf '%s    proxy_ssl_verify on;\n' "$pad"
+            if [[ -n "$origin_cert" ]]; then
+                printf '%s    proxy_ssl_trusted_certificate %s;\n' "$pad" "$origin_cert"
+            fi
+            printf '%s    proxy_ssl_name %s;\n' "$pad" "${origin_sni:-\$host}"
             printf '%s    proxy_pass https://127.0.0.1:%s;\n' "$pad" "$port"
             # ws / httpupgrade 都是 1.1 升级 —— 不能写 2
             printf '%s    proxy_http_version 1.1;\n' "$pad"
@@ -454,7 +494,10 @@ cdn_render_fragment() { # <域名> <输出去向: 文件路径>
                 continue
             fi
             seen="$seen $loc"
-            cdn_render_location "    " "$tag" "$port" "$tr" "$path" 1
+            local _ocert=""
+            _ocert=$(awk '/^[[:space:]]*certificate:/{gsub(/["\047]/,"",$2); print $2; exit}' "$SRV_CONFIGD/$tag.yaml" 2>/dev/null)
+            _ocert="$(_cdn_map_cert_path "$_ocert")"
+            cdn_render_location "    " "$tag" "$port" "$tr" "$path" 1 "$_ocert" "$_dom"
             printf '\n'
             n=$((n+1))
         done <<< "$rows"

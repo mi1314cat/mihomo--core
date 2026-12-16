@@ -1697,13 +1697,80 @@ EOF
     printf '\n请选择 [1-2, 回车取消]: '
     local mode; read -r mode
     case "$mode" in
-        1) [[ -n "$svc" ]]   && _cli_uninstall_unit "$svc"
-           [[ -n "$shsvc" ]] && _cli_uninstall_unit "$shsvc"
-           print_info "配置与节点已保留在 $CLI_ROOT" ;;
-        2) _cli_uninstall_all "$svc" "$shsvc" ;;
+        1|2)
+            local archive
+            archive="$(_cli_uninstall_backup "$mode")" || {
+                print_error "卸载前备份失败, 已中止 (未删除任何内容)"
+                return 1
+            }
+            print_ok "卸载前已备份: $archive"
+            _cli_uninstall_apply "$mode" 0 ;;
         "") print_info "已取消" ;;
-        *)  ui_invalid "$c" ;;
+        *)  ui_invalid "$mode" ;;
     esac
+}
+
+# 卸载前备份（节点/配置/密钥/unit）。默认放安装根同级 backup-mihomo-client/，
+# 不能在 CLI_ROOT 里面 —— 模式 2 会删掉整个 CLI_ROOT。备份失败必须中止删除。
+_cli_uninstall_backup() {  # $1=mode $2=备份根目录(可空) → stdout=归档路径
+    local mode="${1:-service}" bdir="${2:-$(dirname "$CLI_ROOT")/backup-mihomo-client}"
+    local root="$CLI_ROOT" archive ts f u
+    [[ "$root" == /* ]] || root="$(cd "$(dirname "$root")" 2>/dev/null && pwd)/$(basename "$root")"
+    mkdir -p "$bdir" || return 1
+    ts="$(date +%Y%m%d-%H%M%S)"
+    archive="$bdir/mihomo-client-uninstall-${mode}-${ts}.tar.gz"
+    local -a paths=()
+    [[ -e "$root" ]] && paths+=("${root#/}")
+    for u in "$CLI_SERVICE" mihomo-client-share; do
+        f="/etc/systemd/system/$u.service"
+        [[ -f "$f" ]] && paths+=("${f#/}")
+    done
+    (( ${#paths[@]} > 0 )) || return 1
+    tar -czf "$archive" -C / "${paths[@]}" 2>/dev/null || { rm -f "$archive"; return 1; }
+    tar -tzf "$archive" >/dev/null 2>&1 || { rm -f "$archive"; return 1; }
+    printf '%s' "$archive"
+}
+
+_cli_uninstall_apply() {
+    local mode="$1" assume_yes="${2:-0}" svc="$CLI_SERVICE" shsvc="mihomo-client-share"
+    _cli_unit_owned_by_me "$svc"   || svc=""
+    _cli_unit_owned_by_me "$shsvc" || shsvc=""
+    case "$mode" in
+        1)
+            [[ -n "$svc" ]]   && _cli_uninstall_unit "$svc"
+            [[ -n "$shsvc" ]] && _cli_uninstall_unit "$shsvc"
+            print_info "配置与节点已保留在 $CLI_ROOT" ;;
+        2) _cli_uninstall_all "$svc" "$shsvc" "$assume_yes" ;;
+    esac
+}
+
+cli_uninstall_noninteractive() {
+    local mode="" yes=0 backup="" arg
+    while (( $# )); do
+        arg="$1"
+        case "$arg" in
+            --mode)       [[ $# -ge 2 ]] || { print_error "--mode 缺少值"; return 2; }; mode="$2"; shift ;;
+            --mode=*)     mode="${arg#*=}" ;;
+            --yes|-y)     yes=1 ;;
+            --backup-dir) [[ $# -ge 2 ]] || { print_error "--backup-dir 缺少值"; return 2; }; backup="$2"; shift ;;
+            --backup-dir=*) backup="${arg#*=}" ;;
+            *) print_error "未知参数: $arg（用法: __uninstall --mode service|purge --yes [--backup-dir DIR]）"; return 2 ;;
+        esac
+        shift
+    done
+    case "$mode" in
+        ""|1|service|service-only) mode=1 ;;
+        2|purge|all)               mode=2 ;;
+        *) print_error "未知卸载档位: $mode（可用: service|purge）"; return 2 ;;
+    esac
+    (( yes == 1 )) || { print_error "非交互卸载必须先给 --yes"; return 2; }
+    local archive
+    archive="$(_cli_uninstall_backup "$mode" "$backup")" || {
+        print_error "卸载前备份失败, 已中止 (未删除任何内容)"
+        return 1
+    }
+    print_ok "卸载前已备份: $archive"
+    _cli_uninstall_apply "$mode" 1
 }
 
 # 该 systemd unit 是不是本安装目录的?
@@ -1730,7 +1797,7 @@ _cli_uninstall_unit() {
 }
 
 _cli_uninstall_all() {
-    local svc="$1" shsvc="$2"
+    local svc="$1" shsvc="$2" assume_yes="${3:-0}"
     cat <<EOF
 
   即将【永久删除】以下内容 (不可恢复, 建议先备份):
@@ -1747,10 +1814,12 @@ _cli_uninstall_all() {
 
   注意: 本机若还有别的 mihomo 实例 (例如另一个项目), 不要删它们的目录。
 
-  确认彻底删除? 输入 DELETE 继续 (其它任何输入都取消):
 EOF
-    local a; read -r a
-    [[ "$a" == "DELETE" ]] || { print_info "已取消, 未删除任何内容"; return; }
+    if [[ "$assume_yes" != "1" ]]; then
+        printf '  确认彻底删除? 输入 DELETE 继续 (其它任何输入都取消): '
+        local a; read -r a || a=""
+        [[ "$a" == "DELETE" ]] || { print_info "已取消, 未删除任何内容"; return; }
+    fi
 
     # 传空串就跳过 —— cli_uninstall 已按 unit 归属做过校验
     [[ -n "$svc" ]]   && _cli_uninstall_unit "$svc"
@@ -2171,6 +2240,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             exit 0 ;;
         uninstall)
             cli_uninstall ;;
+        __uninstall)
+            shift
+            cli_uninstall_noninteractive "$@"; exit $? ;;
         sub)
             shift
             node_add "$@" ;;

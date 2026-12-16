@@ -787,22 +787,95 @@ EOF
     printf '\n请选择 [1-3, 回车取消]: '
     local mode; read -r mode
     case "$mode" in
-        1) [[ -n "$svc" ]]   && _uninstall_unit "$svc"
-           [[ -n "$shsvc" ]] && _uninstall_unit "$shsvc"
-           print_info "配置与数据已保留在 $SRV_ROOT" ;;
-        2) [[ -n "$svc" ]]   && _uninstall_unit "$svc"
-           [[ -n "$shsvc" ]] && _uninstall_unit "$shsvc"
-           declare -F cdn_wipe_all >/dev/null 2>&1 && cdn_wipe_all
-           rm -f "$SRV_CONFIGD"/*.yaml
-           # 客户端产物一起清 —— 服务配置都没了, 产物指向的端口没人监听
-           rm -f "$SRV_OUT"/*_client-*.yaml 2>/dev/null
-           python3 "$M_LIB/merge.py" --conf "$SRV_CONF" >/dev/null 2>&1 || true
-           print_ok "节点配置与客户端产物已删除 (Nginx 回源片段同步清理)"
-           print_info "证书/out/分享记录已保留在 $SRV_ROOT" ;;
-        3) _uninstall_all "$svc" "$shsvc" ;;
+        1|2|3)
+            local archive
+            archive="$(_srv_uninstall_backup "$mode")" || {
+                print_error "卸载前备份失败, 已中止 (未删除任何内容)"
+                return 1
+            }
+            print_ok "卸载前已备份: $archive"
+            _srv_uninstall_apply "$mode" 0 ;;
         "") print_info "已取消" ;;
-        *)  ui_invalid "$c" ;;
+        *)  ui_invalid "$mode" ;;
     esac
+}
+
+# 卸载前备份（用户证书 / 节点 / 配置 / 面板脚本 / systemd unit 全在包里）。
+# 默认落到安装根的**同级目录** backup-mihomo-core/（不能在 SRV_ROOT 里面 ——
+# 模式 3 会把整个 SRV_ROOT 删掉）。备份失败一律返回非 0，调用方必须中止删除。
+_srv_uninstall_backup() {  # $1=mode $2=备份根目录(可空) → stdout=归档路径
+    local mode="${1:-service}" bdir="${2:-$(dirname "$SRV_ROOT")/backup-mihomo-core}"
+    local root="$SRV_ROOT" archive ts f u
+    [[ "$root" == /* ]] || root="$(cd "$(dirname "$root")" 2>/dev/null && pwd)/$(basename "$root")"
+    mkdir -p "$bdir" || return 1
+    ts="$(date +%Y%m%d-%H%M%S)"
+    archive="$bdir/mihomo-uninstall-${mode}-${ts}.tar.gz"
+    local -a paths=()
+    [[ -e "$root" ]] && paths+=("${root#/}")
+    for u in "$SRV_SERVICE" mihomo-share; do
+        f="/etc/systemd/system/$u.service"
+        [[ -f "$f" ]] && paths+=("${f#/}")
+    done
+    (( ${#paths[@]} > 0 )) || return 1
+    tar -czf "$archive" -C / "${paths[@]}" 2>/dev/null || { rm -f "$archive"; return 1; }
+    tar -tzf "$archive" >/dev/null 2>&1 || { rm -f "$archive"; return 1; }
+    printf '%s' "$archive"
+}
+
+# 执行卸载。$1=mode(1|2|3) $2=assume_yes(1=模式 3 不再问 DELETE)
+_srv_uninstall_apply() {
+    local mode="$1" assume_yes="${2:-0}" svc="$SRV_SERVICE" shsvc="mihomo-share"
+    _srv_unit_owned_by_me "$svc"   || svc=""
+    _srv_unit_owned_by_me "$shsvc" || shsvc=""
+    case "$mode" in
+        1)
+            [[ -n "$svc" ]]   && _uninstall_unit "$svc"
+            [[ -n "$shsvc" ]] && _uninstall_unit "$shsvc"
+            print_info "配置、节点、证书已保留在 $SRV_ROOT" ;;
+        2)
+            [[ -n "$svc" ]]   && _uninstall_unit "$svc"
+            [[ -n "$shsvc" ]] && _uninstall_unit "$shsvc"
+            declare -F cdn_wipe_all >/dev/null 2>&1 && cdn_wipe_all
+            rm -f "$SRV_CONFIGD"/*.yaml
+            # 客户端产物一起清 —— 服务配置都没了, 产物指向的端口没人监听
+            rm -f "$SRV_OUT"/*_client-*.yaml 2>/dev/null
+            python3 "$M_LIB/merge.py" --conf "$SRV_CONF" >/dev/null 2>&1 || true
+            print_ok "节点配置与客户端产物已删除 (Nginx 回源片段同步清理)"
+            print_info "证书/out/分享记录已保留在 $SRV_ROOT" ;;
+        3) _uninstall_all "$svc" "$shsvc" "$assume_yes" ;;
+    esac
+}
+
+# 非交互卸载入口（给 install.sh / PCC / CI）：显式参数 + --yes + 必先备份。
+# 只做本内核自己的 unit/文件；不碰公共基础服务 proxy-share-service。
+uninstall_noninteractive() {
+    local mode="" yes=0 backup="" arg
+    while (( $# )); do
+        arg="$1"
+        case "$arg" in
+            --mode)      [[ $# -ge 2 ]] || { print_error "--mode 缺少值"; return 2; }; mode="$2"; shift ;;
+            --mode=*)    mode="${arg#*=}" ;;
+            --yes|-y)    yes=1 ;;
+            --backup-dir) [[ $# -ge 2 ]] || { print_error "--backup-dir 缺少值"; return 2; }; backup="$2"; shift ;;
+            --backup-dir=*) backup="${arg#*=}" ;;
+            *) print_error "未知参数: $arg（用法: __uninstall --mode service|nodes|purge --yes [--backup-dir DIR]）"; return 2 ;;
+        esac
+        shift
+    done
+    case "$mode" in
+        ""|1|service|service-only) mode=1 ;;
+        2|nodes|node|data)         mode=2 ;;
+        3|purge|all)               mode=3 ;;
+        *) print_error "未知卸载档位: $mode（可用: service|nodes|purge）"; return 2 ;;
+    esac
+    (( yes == 1 )) || { print_error "非交互卸载必须先给 --yes"; return 2; }
+    local archive
+    archive="$(_srv_uninstall_backup "$mode" "$backup")" || {
+        print_error "卸载前备份失败, 已中止 (未删除任何内容)"
+        return 1
+    }
+    print_ok "卸载前已备份: $archive"
+    _srv_uninstall_apply "$mode" 1
 }
 
 # ---------------------------------------------------------------- 公共基础服务
@@ -860,7 +933,7 @@ _uninstall_unit() {
 # 借鉴 参考实现 的做法: 放行过的端口登记在 .fw-ports, 卸载时按清单精确
 # 回收, 不扫防火墙全表 (避免误删用户自己的规则)。
 _uninstall_all() {
-    local svc="${1:-}" shsvc="${2:-}"
+    local svc="${1:-}" shsvc="${2:-}" assume_yes="${3:-0}"
     [[ -n "$svc" ]]   || svc=$(_srv_unit_owned_by_me "$SRV_SERVICE"   && echo "$SRV_SERVICE")
     [[ -n "$shsvc" ]] || shsvc=$(_srv_unit_owned_by_me "mihomo-share" && echo "mihomo-share")
     cat <<EOF
@@ -878,10 +951,12 @@ _uninstall_all() {
     防火墙    : 只回收本程序登记在 .fw-ports 里的端口, 不动其它规则
     不含      : 公共基础服务 proxy-share-service (M/SB/X 共用) 及其数据
 
-  确认彻底删除? 输入 DELETE 继续 (其它任何输入都取消):
 EOF
-    local a; read -r a
-    [[ "$a" == "DELETE" ]] || { print_info "已取消, 未删除任何内容"; return; }
+    if [[ "$assume_yes" != "1" ]]; then
+        printf '  确认彻底删除? 输入 DELETE 继续 (其它任何输入都取消): '
+        local a; read -r a || a=""
+        [[ "$a" == "DELETE" ]] || { print_info "已取消, 未删除任何内容"; return; }
+    fi
 
     # 传空串就跳过 —— uninstall_service 已按 unit 归属做过校验
     [[ -n "$svc" ]]   && _uninstall_unit "$svc"
@@ -1712,6 +1787,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             exit 0 ;;
         uninstall)
             uninstall_service ;;
+        __uninstall)
+            shift
+            uninstall_noninteractive "$@"; exit $? ;;
         *)
             main_menu "$@" ;;
     esac

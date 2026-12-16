@@ -233,7 +233,7 @@ pick_proxy() {
         printf '%s' "$_pfx"; return 0
     fi
     # 非交互: 有环境变量就用, 没有就静默直连 (与 SB 一致)
-    if [[ ! -t 0 ]]; then
+    if [[ ! -t 0 || "${MIHOMO_NONINTERACTIVE:-0}" == "1" ]]; then
         [[ -n "${https_proxy:-}${http_proxy:-}" ]] && { printf '%s' "${https_proxy:-$http_proxy}"; return 0; }
         _collect_proxy_candidates
         local q

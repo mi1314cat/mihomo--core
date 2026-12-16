@@ -67,9 +67,9 @@ jq_py 'd["data"]["fields"][0]["name"] == "port" and d["data"]["fields"][0]["type
 # R5-M: vless 档位 = vless-ws（TLS+WS）：字段表 = port/enc/fp/self_sign。
 # dest 不在里面 —— vless-ws 没有 reality 段（谁把 dest 塞进来，下一段 C 的
 # 生成器交叉核对会当场抓出来）。
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "enc", "fp", "self_sign", "domain", "preset"]' \
-      "vless: 字段表 = [port, enc, fp, self_sign, domain, preset]（顺序即渲染顺序）"
-jq_py 'd["data"]["field_keys"] == ["port", "enc", "fp", "self_sign", "domain", "preset"] and d["data"]["meta"]["field_keys"] == d["data"]["field_keys"]' \
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "enc", "fp", "self_sign", "tag", "listen_addr", "domain", "preset"]' \
+      "vless: 字段表 = [port, enc, fp, self_sign, tag, listen_addr, domain, preset]（顺序即渲染顺序）"
+jq_py 'd["data"]["field_keys"] == ["port", "enc", "fp", "self_sign", "tag", "listen_addr", "domain", "preset"] and d["data"]["meta"]["field_keys"] == d["data"]["field_keys"]' \
       "vless: field_keys 与 fields 同序，且 meta 里有同一份（PCC 只透传 meta）"
 jq_py 'd["data"]["fields"][1]["type"] == "bool" and d["data"]["fields"][1]["default"] is False and d["data"]["fields"][1].get("advanced") is True' \
       "vless: enc 是 bool / 默认 false / advanced"
@@ -77,15 +77,15 @@ jq_py 'd["data"]["protocols"] == ["vless", "reality", "trojan", "hysteria2", "tu
       "schema.protocols 列全终端 9 单协议 + vmess/shadowsocks（11 个）"
 
 run_kctl 0 "schema hysteria2 可用" server node schema --proto hysteria2 --json
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "self_sign", "up", "down", "domain", "obfs", "obfs_password", "ports", "hop_interval", "masquerade", "fingerprint", "preset"]' \
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "self_sign", "up", "down", "domain", "obfs", "obfs_password", "ports", "hop_interval", "masquerade", "fingerprint", "tag", "listen_addr", "preset"]' \
       "hysteria2: port/self_sign + 带宽/域名/obfs/跳跃/伪装/证书 pin + preset"
 run_kctl 0 "schema tuic 可用" server node schema --proto tuic --json
-jq_py 'd["data"]["listener_type"] == "tuic" and [f["name"] for f in d["data"]["fields"]] == ["port", "self_sign", "preset"]' \
+jq_py 'd["data"]["listener_type"] == "tuic" and [f["name"] for f in d["data"]["fields"]] == ["port", "self_sign", "tag", "listen_addr", "preset"]' \
       "tuic: listener 类型映射正确（port + self_sign + preset）"
 
 # 档位名也能解析（reality 的 listener type 是 vless）
 run_kctl 0 "schema reality（档位名）可用" server node schema --proto reality --json
-jq_py 'd["data"]["proto"] == "reality" and d["data"]["listener_type"] == "vless" and d["data"]["field_keys"] == ["port", "enc", "dest", "fp", "preset"]' \
+jq_py 'd["data"]["proto"] == "reality" and d["data"]["listener_type"] == "vless" and d["data"]["field_keys"] == ["port", "enc", "dest", "fp", "tag", "listen_addr", "preset"]' \
       "reality: listener 是 vless，字段表 = [port, enc, dest, fp, preset]（有 dest、无 self_sign）"
 
 # ---- gen / proto_alias：schema 必须自己讲清"协议名 → 实际档位" ----------
@@ -150,10 +150,10 @@ for _np in anytls trojan vmess shadowsocks snell mieru sudoku; do
 done
 
 run_kctl 0 "schema anytls（字段断言）" server node schema --proto anytls --json
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "fp", "self_sign", "preset"]' \
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "fp", "self_sign", "tag", "listen_addr", "preset"]' \
       "anytls: port/fp/self_sign/preset"
 run_kctl 0 "schema trojan（字段断言）" server node schema --proto trojan --json
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "dest", "fp", "self_sign", "domain", "preset"]' \
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "dest", "fp", "tag", "listen_addr", "self_sign", "domain", "preset"]' \
       "trojan: 字段并集含 reality(dest) / tls(self_sign) / CDN(domain)"
 jq_py 'any(p["id"] == "trojan-tls" for p in d["data"]["presets"]) and any(p["id"] == "cdn-t-ws" for p in d["data"]["presets"])' \
       "trojan: presets 覆盖 TLS 与 CDN 档位"
@@ -614,6 +614,13 @@ for gid, g in sorted(gens.items()):
     # 反向：gen 表 reality=1 的档位必须导出 dest
     if g["reality"] and "dest" not in keys:
         bad.append("%s: gen 表 reality=1，但 schema 没导出 dest" % gid)
+    # tag / listen_addr 所有档位都必须导出，且生成器真带 listener 的 name/listen 行
+    if "tag" not in keys:
+        bad.append("%s: 没导出 tag（自定义节点名）" % gid)
+    if "listen_addr" not in keys:
+        bad.append("%s: 没导出 listen_addr（监听地址）" % gid)
+    if "listen:" not in body:
+        bad.append("%s: 生成器 %s 没有 listen: 行，listen_addr 无落点" % (gid, g["fn"]))
 
 print("CHECKED\t%d" % checked)
 for b in bad:
@@ -692,6 +699,31 @@ jq_py 'd["code"] == "UNSUPPORTED"' "self_sign: false 在参数层被放行"
 run_kctl 0 "schema hysteria2（self_sign 断言）" server node schema --proto hysteria2 --json
 jq_py "d['data']['fields'][1]['name'] == 'self_sign' and d['data']['fields'][1]['type'] == 'bool' and d['data']['fields'][1]['default'] is True" \
       "self_sign: bool / 默认 true（= 不传时 create 仍传 --self-sign，与改动前一致）"
+
+# tag / listen_addr（K-07）：参数面放行 + 非法值在调内核前拒绝 + schema 有字段
+run_kctl 2 "tag 非法字符被拒" server node create --proto vless --params '{"tag":"bad tag"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "tag"' \
+      "tag: 空格/引号等 YAML 危险字符被拒（只允许 [A-Za-z0-9._-]）"
+run_kctl 2 "tag 空串被拒" server node create --proto vless --params '{"tag":""}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "tag"' "tag: 空串被拒"
+run_kctl 3 "tag 合法 → 参数层放行" \
+    server node create --proto vless --params '{"tag":"qa-node-1","port":20513}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "tag: 合法名称在参数层放行（停在未安装）"
+run_kctl 2 "listen_addr 域名被拒" server node create --proto vless --params '{"listen_addr":"example.com"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "listen_addr"' \
+      "listen_addr: 只认 IP，域名被拒"
+run_kctl 2 "listen_addr 越界 IP 被拒" server node create --proto vless --params '{"listen_addr":"999.1.1.1"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "listen_addr"' \
+      "listen_addr: 非法 IPv4 被拒"
+run_kctl 3 "listen_addr 合法 → 参数层放行" \
+    server node create --proto vless --params '{"listen_addr":"127.0.0.1","port":20514}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "listen_addr: 合法地址在参数层放行"
+run_kctl 3 "listen_addr IPv6 :: 合法 → 参数层放行" \
+    server node create --proto snell --params '{"listen_addr":"::","port":20515}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "listen_addr: :: 通过 IP 校验"
+run_kctl 0 "schema vless（tag/listen_addr 字段断言）" server node schema --proto vless --json
+jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "tag")["type"] == "text" and next(f for f in d["data"]["fields"] if f["name"] == "listen_addr")["type"] == "text"' \
+      "tag/listen_addr: 都是 text，可输入"
 # 默认值必须与实现同源：create 未给 self_sign 时 self_sign_eff 必须是 1
 if grep -q 'local self_sign_set=0 self_sign_eff=1' "$KCTL"; then
     ok "create 的 self_sign 默认值 = true（源码钉住）"

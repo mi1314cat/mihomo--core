@@ -414,7 +414,9 @@ cmd_capabilities() {
   # _client_available —— 探测结论和实际执行必须一致（V-35 的另一半：
   # 之前探测要求 CLI_CONF 存在，import 却只查 client.sh，两边不同源）。
   if _client_available; then has_client="true"; fi
-  [[ -d "$CONFIGD_DIR" || -f "$ROOT/src/server.sh" ]] && has_server="true"
+  # 服务端组件 = conf/config.d 真实存在（安装器独占创建）。只看 src/server.sh
+  # 会把源码树/残留半装目录误报成已安装（能力表撒谎，PCC 会点一个必然 3 的命令）。
+  [[ -d "$CONFIGD_DIR" ]] && has_server="true"
   # ★ config.validate / node.export 的 supported 必须与"真的能跑"同源。
   #   两者的硬前置都是 conf/config.d（服务端安装器独占创建），validate 还要
   #   mihomo 二进制，export 还要 PyYAML。缺哪项就 false + reason —— 不允许
@@ -448,6 +450,32 @@ cmd_capabilities() {
   # 缺它就既导不出字段表、也调用不了生成器 —— 两个命令一律如实报 false。
   local al_ok="false" al_reason=""
   if [[ -f "$ROOT/src/conf/all.sh" ]]; then al_ok="true"; else al_reason="缺少 src/conf/all.sh（服务端组件未安装？）"; fi
+  # create 的完整前置（命令实现里的闸门 + 生成器依赖）：
+  #   conf/config.d（安装根）+ src/conf/all.sh（生成器）+ 它 source/调用的
+  #   env.sh / merge.py / validate.py。缺任何一项 create 都会在真跑时失败，
+  #   能力表必须如实 false（不许无条件 true）。
+  local create_ok="false" create_reason="" remove_ok="false" remove_reason=""
+  if [[ "$has_configd" != "true" ]]; then
+    create_reason="未安装服务端组件（无 conf/config.d）"
+  elif [[ "$al_ok" != "true" ]]; then
+    create_reason="$al_reason"
+  elif [[ ! -f "$ROOT/src/lib/env.sh" || ! -f "$ROOT/src/lib/merge.py" \
+          || ! -f "$ROOT/src/lib/validate.py" ]]; then
+    create_reason="生成器依赖缺失（src/lib/env.sh / merge.py / validate.py）"
+  else
+    create_ok="true"
+  fi
+  if [[ "$has_configd" != "true" ]]; then
+    remove_reason="未安装服务端组件（无 conf/config.d）"
+  else
+    local _ds _have_del=0
+    for _ds in Reality.sh Trojan.sh VLESS.sh hysteria2.sh TUIC.sh AnyTLS.sh \
+               Snell.sh Mieru.sh Sudoku.sh; do
+      [[ -f "$ROOT/src/conf/$_ds" ]] && { _have_del=1; break; }
+    done
+    if [[ $_have_del -eq 1 ]]; then remove_ok="true"
+    else remove_reason="缺少单协议删除脚本（src/conf/*.sh）"; fi
+  fi
   # 每个协议的字段表**现算**（_m_node_field_keys 是唯一真源，schema 命令用的是
   # 同一个函数）。能力表里也不许手抄第二份 —— 抄了就会和 schema 漂。
   local cap_fields cap_protos=""
@@ -463,14 +491,20 @@ cmd_capabilities() {
   read -r cap_hy2_up cap_hy2_down <<<"$(_m_node_hy2_bw_defaults)"
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_ROOT" "$CONFIGD_DIR" "$client_reason" \
                           "$has_configd" "$has_bin" "$has_pyyaml" "$u_ok" "$u_reason" \
-                          "$al_ok" "$al_reason" "$cap_protos" "$cap_fields" \
+                          "$al_ok" "$al_reason" "$create_ok" "$create_reason" \
+                          "$remove_ok" "$remove_reason" "$cap_protos" "$cap_fields" \
                           "$cap_hy2_up" "$cap_hy2_down" <<'PY'
 import json, sys
 role, hc, hs, schema, croot, cdir, reason, hcd, hbin, hyaml, uok, ureason, \
-    alok, alreason, cap_protos, cap_fields, hy2_up, hy2_down = sys.argv[1:19]
+    alok, alreason, createok, createreason, removeok, removereason, \
+    cap_protos, cap_fields, hy2_up, hy2_down = sys.argv[1:23]
 b = lambda s: s == "true"
 al_ok = b(alok)
 al_reason = alreason or None
+create_ok = b(createok)
+create_reason = createreason or None
+remove_ok = b(removeok)
+remove_reason = removereason or None
 PROTOS = [p for p in cap_protos.split() if p]
 FIELDS = {}
 for line in cap_fields.splitlines():
@@ -509,10 +543,13 @@ print(json.dumps({
     "client.apply":       {"supported": b(hc), "since": 1 if b(hc) else None,
                            "reason": None if b(hc) else reason},
     "server.nodes":       {"supported": b(hs), "since": 1 if b(hs) else None,
-                           "reason": None if b(hs) else "未安装服务端组件"},
+                           "reason": None if b(hs) else
+                           "未安装服务端组件（无 conf/config.d）"},
     # create：编排 all.sh --only <proto> --quick [--self-sign] [--dest] [--fp]，上游零改动。
     # 协议名单直接读 all.sh 的 ALL_GEN_IDS，不维护第二份。
-    "server.node.create": {"supported": True, "since": 1,
+    "server.node.create": {"supported": create_ok,
+                           "since": 1 if create_ok else None,
+                           "reason": create_reason,
                            "fields_source": "server node schema",
                            "protocols": PROTOS,
                            "note": "kctl 编排 all.sh --only --quick；--proto 必填（gen 档位名或 schema 协议名）"},
@@ -523,7 +560,7 @@ print(json.dumps({
     #   receipt = 回执里一定会出现的键；read_back_verify = 每个新字段都回读落盘
     #   YAML 复核（mihomo 对未知键静默忽略，`mihomo -t` 照样通过）。
     "server.node.create.params": (
-        {"supported": b(hs) and al_ok, "since": 2, "json": True,
+        {"supported": create_ok, "since": 2 if create_ok else None, "json": True,
          "protocols": PROTOS,
          "fields": FIELDS,
          "params_only_keys": ["domain"],
@@ -601,9 +638,7 @@ print(json.dumps({
                      "verified", "client_config"],
          "read_back_verify": True,
          "read_back_targets": ["fragment", "client", "merged"],
-         "reason": None if (b(hs) and al_ok) else al_reason}
-        if (b(hs) and al_ok) else
-        {"supported": False, "since": None, "reason": al_reason}),
+          "reason": create_reason}),
     # schema：字段表真源（只读）。没有 src/conf/all.sh 就连 gen 名单都读不出，
     # 所以前置就是它 —— 与 cmd_server_node_schema 里的闸门同一个判据。
     "server.node.schema": ({"supported": True, "since": 2, "json": True,
@@ -616,7 +651,9 @@ print(json.dumps({
                            {"supported": False, "reason": al_reason}),
     # remove：走单协议面板菜单 3（delete_config）+ m_sync_reload，仓库里只有
     # 这一条删除路径。vmess-*/ss 片段没有对应面板脚本 → 该节点返回 UNSUPPORTED(3)。
-    "server.node.remove": {"supported": True, "since": 1,
+    "server.node.remove": {"supported": remove_ok,
+                           "since": 1 if remove_ok else None,
+                           "reason": remove_reason,
                            "note": "编排 src/conf/<管理协议>.sh 面板菜单 3；vmess-*/ss 片段无面板脚本，返回 UNSUPPORTED"},
     # export：只读汇总 config.d/*.yaml（片段是唯一真源）+ config.yaml 里手工添加的
     # listener。只输出 name/protocol/port/config 四个字段，凭据永不进 JSON ——
@@ -1478,6 +1515,10 @@ _m_node_field_keys() {  # $1=gen id → 每行一个字段名；认不出的档�
   case "$gen" in
     cdn-*|xhttp-cdn) printf 'domain\n' ;;
   esac
+  # 自定义节点名 / 监听地址：所有档位通用（all.sh 的生成器模板统一带
+  # listener `name:` 与 `listen:` 行，由 M_NODE_TAG_OVERRIDE / ALL_LISTEN_ADDR
+  # 注入；默认不设，生成器原生行为不变）。
+  printf 'tag\nlisten_addr\n'
   return 0
 }
 
@@ -1526,7 +1567,7 @@ _m_node_is_range() { [[ "$1" == *-* ]]; }
 # 两处必须一致（schema 一处、校验一处），迟早漂。
 _m_node_params_parse() {  # $1=json $2=listener type $3=allowed fields $4=fp 取值表 $5=up区间 $6=down区间
   python3 - "$1" "$2" "${3:-}" "${4:-}" "${5:-}" "${6:-}" <<'PY'
-import json, re, sys
+import ipaddress, json, re, sys
 raw, ltype, allowed_s, fp_s, up_range_s, down_range_s = sys.argv[1:7]
 ALLOWED = [k for k in allowed_s.split() if k]
 FP_VALUES = [v for v in fp_s.split() if v]
@@ -1661,6 +1702,20 @@ for k, v in d.items():
             fail("fingerprint", "fingerprint 必须是证书 DER 的 SHA256（64 位小写 hex；"
                  "与 standalone hysteria2.sh 的 cert_pin 同格式），收到 %r" % (v,))
         out.append(("fingerprint", s))
+    elif key == "tag":
+        s = "" if v is None else str(v).strip()
+        # listener 名会原样写进 YAML 的 `name:`（不加引号），因此只接受
+        # 安全字符，避免引号/换行/冒号破坏结构或让回读对不上。
+        if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', s):
+            fail("tag", "tag 只允许字母/数字/._-，且以字母或数字开头（1-128 字符），收到 %r" % (v,))
+        out.append(("tag", s))
+    elif key == "listen_addr":
+        s = "" if v is None else str(v).strip()
+        try:
+            ipaddress.ip_address(s)
+        except ValueError:
+            fail("listen_addr", "listen_addr 必须是 IP 地址（0.0.0.0 / 127.0.0.1 / :: 等），不能是域名或主机名，收到 %r" % (v,))
+        out.append(("listen_addr", s))
     elif key in ("up", "down"):
         # 与 src/lib/env.sh 的 m_hy2_bw_set 同一判据：裸数字 + 落在区间内。
         # 单位 Mbps；写成 "60 mbps" / 小数会被内核静默变 0（见 env.sh:786-790）。
@@ -1745,22 +1800,78 @@ _m_node_enc_material() {  # 0=成功；失败时 stdout 是 reason
 #   port.range = true  —— PCC 据此放开 `a-b`（PCC §4.1 is_range_port 认的就是它）
 #   enc 只有 vless 有；type=bool
 cmd_server_node_schema() {
-  local proto=""
+  local proto="" all_flag=0
   while (( $# )); do
     case "$1" in
       --proto) _need_value --proto "$#" "${2:-}"; proto="$2"; shift ;;
+      --all)   all_flag=1 ;;
       "") ;;
-      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server node schema --proto <p> --json）" \
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（用法: server node schema --proto <p> | --all [--json]）" \
            '{"field":"proto"}' 2 ;;
     esac
     shift
   done
-  [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT \
-    "缺少 --proto（可用: $(_m_node_schema_protos)）" '{"field":"proto"}' 2
+  if [[ $all_flag -eq 0 ]]; then
+    [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT \
+      "缺少 --proto（可用: $(_m_node_schema_protos)）" '{"field":"proto"}' 2
+  elif [[ -n "$proto" ]]; then
+    _json_fail INVALID_ARGUMENT "--proto 与 --all 不能同时用" '{"field":"proto"}' 2
+  fi
 
   local allsh="$ROOT/src/conf/all.sh"
   [[ -f "$allsh" ]] || _json_fail UNSUPPORTED \
     "找不到 $allsh（服务端组件未安装？）" '{"reason":"no_all_sh"}' 3
+
+  # --all：一次返回全部 gen 档位的元数据（proto / listener_type / require）。
+  # PCC 的 --list-profiles 需要 28 个档位的协议名与证书要求；每档单独调一次
+  # schema 在慢机上要 60 秒以上（每次都要启动一遍 bash+kctl）。这里用**同一个
+  # 进程内的同一套 helper**（_m_node_gen_table / _m_node_proto_alias /
+  # _m_node_listener_type）批量算出来，不新增第二份映射。
+  if [[ $all_flag -eq 1 ]]; then
+    local _protos _aliases _gens _p _g _id _label _reality _tls _mproto _fn _ltype _proto
+    _protos="$(_m_node_schema_protos)"
+    _aliases=""
+    for _p in $_protos; do
+      _g="$(_m_node_proto_alias "$_p")"
+      _aliases+="$_p"$'\t'"$_g"$'\n'
+    done
+    _gens=""
+    while IFS=$'\t' read -r _id _label _reality _tls _mproto _fn; do
+      [[ -n "$_id" ]] || continue
+      _ltype="$(_m_node_listener_type "$_mproto")"
+      _proto="$_ltype"
+      for _p in $_protos; do
+        if [[ "$(_m_node_proto_alias "$_p")" == "$_id" ]]; then _proto="$_p"; break; fi
+      done
+      _gens+="$_id"$'\t'"$_proto"$'\t'"$_ltype"$'\t'"$_reality"$'\t'"$_tls"$'\n'
+    done <<< "$(_m_node_gen_table)"
+    emit "$(python3 - "$_protos" "$_aliases" "$_gens" <<'PY'
+import json, sys
+protos = [p for p in sys.argv[1].split() if p]
+aliases = {}
+for line in sys.argv[2].splitlines():
+    if "\t" in line:
+        p, g = line.split("\t", 1)
+        aliases[p] = g
+gens = {}
+for line in sys.argv[3].splitlines():
+    if not line.strip():
+        continue
+    cols = line.split("\t")
+    while len(cols) < 5:
+        cols.append("")
+    gid, proto, ltype, reality, tls = cols[:5]
+    gens[gid] = {
+        "proto": proto or None,
+        "listener_type": ltype or None,
+        "require": {"reality": reality == "1", "tls": int(tls or "0")},
+    }
+print(json.dumps({"protocols": protos, "aliases": aliases, "gens": gens},
+                 ensure_ascii=False))
+PY
+)" "schemas"
+    return 0
+  fi
 
   # 入参既可以是协议名（vless/trojan/anytls/…，PCC 用这个），也可以是档位
   # （vless-ws/reality/tuicv5 …，命令行用这个）—— 两者都能解析到协议族与 listener。
@@ -1929,7 +2040,19 @@ for key in keys:
             help="true = 用内核自己的命令（mihomo generate vless-mlkem768，退而 "
                  "vless-x25519）现场生成一对密钥：服务端 listener 写 decryption、"
                  "客户端产物写 encryption。两半必须成对，拧反会整份配置不加载。"
-                 "只适用于 vless 系 listener（含 reality）。")
+                     "只适用于 vless 系 listener（含 reality）。")
+    elif key == "tag":
+        fld("tag", "节点名 (tag)", "text", default=None, group="basic",
+            help="自定义 listener 名与客户端产物节点名（同一节点三处同名）。"
+                 "只允许字母/数字/._-，以字母或数字开头（1-128 字符），且不能与"
+                 "现有 listener 重名；留空 = 沿用 all.sh 自动命名 "
+                 "（M-<协议><序号>-<形态>）。")
+    elif key == "listen_addr":
+        fld("listen_addr", "监听地址", "text", default=None, group="advanced",
+            advanced=True,
+            help="服务端 listener 的 listen（IP 地址，如 0.0.0.0 / 127.0.0.1 / ::）。"
+                 "留空 = 沿用生成器默认（多数档位 0.0.0.0，snell/mieru/sudoku 为 ::）。"
+                 "填入后会回读片段与 merge 产物确认落盘。")
     elif key == "dest":
         fld("dest", "REALITY 握手目标 (dest)", "text", default=None,
             group="reality", show_if=show_for("dest"),
@@ -2035,8 +2158,6 @@ UNSUPPORTED = [
                 "find_cert()/scan_certs() 自动挑，没有 --cert/--key 旗标；只能"
                 "整体选 self_sign"),
     why("key", "同上（与 cert 成对，私钥由 find_cert 配对选出，不是参数）"),
-    why("name", "节点名由 all.sh 的 m_node_tag 按协议+序号+形态自动生成，"
-                "create 没有自定义 tag 的入口"),
     why("uuid", "all.sh 用环境文件里的全局 UUID（ensure_env → SRV_ENV），"
                 "create 不能按节点改；改它会影响同一次生成的所有节点"),
     why("password", "vless/vmess 用 UUID，trojan/tuic/anytls/hy2 用 UUID 派生密码；"
@@ -2184,6 +2305,7 @@ PY
 
 cmd_server_node_create() {
   local proto="" port="" domain="" timeout=240 params_raw="" has_params=0
+  local cert_file="" key_file=""
   local h_port=0 h_domain=0
   while (( $# )); do
     case "$1" in
@@ -2191,12 +2313,24 @@ cmd_server_node_create() {
       --port)    _need_value --port "$#" "${2:-}";    port="$2"; h_port=1; shift ;;
       --domain)  _need_value --domain "$#" "${2:-}";  domain="$2"; h_domain=1; shift ;;
       --params)  _need_value --params "$#" "${2:-}";  params_raw="$2"; has_params=1; shift ;;
+      --cert-file) _need_value --cert-file "$#" "${2:-}"; cert_file="$2"; shift ;;
+      --key-file)  _need_value --key-file "$#" "${2:-}";  key_file="$2"; shift ;;
       --timeout) _need_value --timeout "$#" "${2:-}"; timeout="$2"; shift ;;
       "") ;;
-      *) _json_fail INVALID_ARGUMENT "未知参数: $1（create 支持 --proto/--port/--domain/--params/--timeout）" "null" 2 ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（create 支持 --proto/--port/--domain/--params/--cert-file/--key-file/--timeout）" "null" 2 ;;
     esac
     shift
   done
+
+  # 显式证书必须成对；只给一个就失败（绝不悄悄回退扫描/自签）。
+  if [[ -n "$cert_file" || -n "$key_file" ]]; then
+    if [[ -z "$cert_file" || -z "$key_file" ]]; then
+      _json_fail INVALID_ARGUMENT "--cert-file 与 --key-file 必须成对给出" \
+        '{"field":"key_file","pair_with":"cert_file"}' 2
+    fi
+    [[ -f "$cert_file" ]] || _json_fail INVALID_ARGUMENT "证书不存在: $cert_file" '{"field":"cert_file"}' 2
+    [[ -f "$key_file" ]] || _json_fail INVALID_ARGUMENT "私钥不存在: $key_file" '{"field":"key_file"}' 2
+  fi
 
   local ids; ids="$(_m_node_gen_ids)"
   [[ -n "$proto" ]] || _json_fail INVALID_ARGUMENT "缺少 --proto（可用: $ids）" '{"field":"proto"}' 2
@@ -2268,6 +2402,7 @@ cmd_server_node_create() {
   # ---- --params：全部校验在调内核之前 ----
   local -a given=()  # 本次**显式**给的字段名（含 flag）
   local p_port p_enc p_domain p_dest p_fp p_self_sign p_up p_down p_preset
+  local p_tag="" p_listen_addr=""
   local p_obfs p_obfs_password p_ports p_hop_interval p_masquerade p_fingerprint
   local fpvals="" allowed_fields
   fpvals="$(_m_node_fp_values 2>/dev/null)" || fpvals=""
@@ -2313,6 +2448,8 @@ cmd_server_node_create() {
         hop_interval) p_hop_interval="$_val"; given+=(hop_interval) ;;
         masquerade) p_masquerade="$_val"; given+=(masquerade) ;;
         fingerprint) p_fingerprint="$_val"; given+=(fingerprint) ;;
+        tag)        p_tag="$_val";      given+=(tag) ;;
+        listen_addr) p_listen_addr="$_val"; given+=(listen_addr) ;;
       esac
     done < <(printf '%s\n' "$pv")
   fi
@@ -2468,6 +2605,34 @@ cmd_server_node_create() {
     done < <(_m_node_port_members "$port")
   fi
 
+  # 自定义节点名不能与已有节点重名：mihomo 的 listener/客户端都靠 name，
+  # 重名会让 merge 后出现两个同名 listener（或客户端只认到其中一个）。
+  # 只查**当前已存在**的 listener/片段，不查即将新建的这个。
+  if [[ -n "$p_tag" ]]; then
+    if python3 - "$p_tag" "$CONFIGD_DIR" "$SRV_CONF_DIR/config.yaml" <<'PY'
+import glob, os, re, sys
+want = sys.argv[1]
+paths = sorted(glob.glob(os.path.join(sys.argv[2], "*.yaml")))
+if os.path.isfile(sys.argv[3]):
+    paths.append(sys.argv[3])
+pat = re.compile(r'^\s*(?:-\s*)?name:\s*["\']?([^"\'\s#]+)')
+for p in paths:
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = pat.match(line)
+                if m and m.group(1) == want:
+                    raise SystemExit(0)
+    except OSError:
+        continue
+raise SystemExit(1)
+PY
+    then
+      _json_fail CONFLICT "tag 已存在: $p_tag（与现有 listener 重名，拒绝覆盖）" \
+        '{"field":"tag"}' 4
+    fi
+  fi
+
   # 记录创建前的片段清单 + 客户端产物清单（纯内存，不用临时文件 ——
   # 也就没有 trap RETURN 的坑）。客户端产物用差集找，不猜文件名。
   local -a before after before_out after_out
@@ -2508,10 +2673,14 @@ cmd_server_node_create() {
   local -a genv=( SRV_ROOT="$ROOT" CONF_DIR="$CONFIGD_DIR" OUT_DIR="$ROOT/out"
                   ALL_PORT_RANGE="$env_range" ALL_CERT_MODE="$cert_mode"
                   NO_SHARE="${NO_SHARE:-1}" CDN_DOMAIN="$cdn_dom" )
+  [[ -n "$cert_file" ]] && genv+=(ALL_CERT_FILE="$cert_file" ALL_CERT_KEY="$key_file")
   [[ -n "$gate" ]] && genv+=("$gate")
   # 两个注入点（all.sh 里同名变量的说明是关键: 区间不碰 iptables、enc 的两半
   # 必须成对）。**只在需要时出现**在 env 里 → 不设时 all.sh 的行为一字不变。
   [[ -n "$listen_range" ]] && genv+=(ALL_LISTEN_PORT="$listen_range")
+  # 自定义节点名 / 监听地址：只在显式给出时注入，不设时生成器行为逐字不变。
+  [[ -n "$p_tag" ]] && genv+=(M_NODE_TAG_OVERRIDE="$p_tag")
+  [[ -n "$p_listen_addr" ]] && genv+=(ALL_LISTEN_ADDR="$p_listen_addr")
   [[ -n "$enc_dec" ]] && genv+=(ALL_ENC_DECRYPTION="$enc_dec" ALL_ENC_ENCRYPTION="$enc_enc")
   # hysteria2 带宽注入点：只在用户显式给了 up/down 时出现（不设 → all.sh
   # 仍读状态文件/默认值，行为不变）。不写状态文件，只影响本次生成。
@@ -2640,19 +2809,23 @@ cmd_server_node_create() {
                        "${up_eff:-}" "${down_eff:-}" "${obfs_eff:-}" \
                        "${obfs_password_eff:-}" "${ports_eff:-}" \
                        "${hop_interval_eff:-}" "${masquerade_eff:-}" \
-                       "${sni_eff:-}" "${fingerprint_eff:-}" <<'PY'
+                       "${sni_eff:-}" "${fingerprint_eff:-}" \
+                       "${p_tag:-}" "${p_listen_addr:-}" <<'PY'
 import json, os, sys
 
 _argv = list(sys.argv[1:])
 # 向后兼容：旧单测/外部调用只传前 21 个参数（新字段都当"未要求"）。
 if len(_argv) < 30:
     _argv += [""] * (30 - len(_argv))
+if len(_argv) < 32:
+    _argv += [""] * (32 - len(_argv))
 (frag, created, proto_gen, ltype, req_port, listen_range, enc_want, enc_method,
  dec_expected, enc_expected, merged_path, client_list, usedf, overf,
  proto_alias, p_enc, dest_expected, fp_expected, self_sign_expected,
  certs_dir, field_keys, up_expected, down_expected, obfs_expected,
  obfs_pw_expected, ports_expected, hop_expected, masquerade_expected,
- sni_expected, fingerprint_expected) = _argv[:30]
+ sni_expected, fingerprint_expected, tag_expected,
+ listen_expected) = _argv[:32]
 
 enc_want = enc_want == "1"
 self_sign_expected = self_sign_expected == "1"
@@ -2682,6 +2855,10 @@ if "domain" not in keys:
     sni_expected = ""
 if "fingerprint" not in keys:
     fingerprint_expected = ""
+if "tag" not in keys:
+    tag_expected = ""
+if "listen_addr" not in keys:
+    listen_expected = ""
 
 
 def read_lines(path):
@@ -2744,12 +2921,13 @@ def listener_from_fragment(path):
                 "obfs": one.get("obfs"),
                 "obfs_password": one.get("obfs-password"),
                 "obfs_pw_present": bool(one.get("obfs-password")),
+                "listen": one.get("listen"),
             }
             return (one.get("name"), one.get("port"), one.get("decryption"),
                     extra)
     import re
     name = port = dec = None
-    cert = rdest = None
+    cert = rdest = listen = None
     masq = obfs = None
     obfs_pw = None
     hop = ports = None
@@ -2773,6 +2951,10 @@ def listener_from_fragment(path):
                 m = re.match(r'^\s*certificate:\s*(.+?)\s*$', line)
                 if m:
                     cert = scalar(m.group(1))
+            if listen is None:
+                m = re.match(r'^\s*listen:\s*(.+?)\s*$', line)
+                if m:
+                    listen = scalar(m.group(1))
             if rdest is None:
                 m = re.match(r'^\s*dest:\s*(.+?)\s*$', line)
                 if m:
@@ -2811,8 +2993,8 @@ def listener_from_fragment(path):
              "certificate": cert, "private_key_present": False,
              "masquerade": masq, "obfs": obfs,
              "obfs_password": obfs_pw,
-             "obfs_pw_present": bool(obfs_pw),
-             "ports": ports, "hop_interval": hop})
+            "obfs_pw_present": bool(obfs_pw),
+            "ports": ports, "hop_interval": hop, "listen": listen})
 
 
 def proxies_from(path):
@@ -2906,6 +3088,23 @@ except OSError as e:
 
 ver["fragment"] = {"name": fname, "port": fport,
                    "decryption_present": bool(fdec)}
+
+# 自定义 tag：片段 listener 名、客户端产物名、merge 后 listener 名三处必须
+# 都是请求的那个（mihomo 对未知字段静默忽略，但名字不对是用户一眼可见的假成功）。
+if tag_expected:
+    ver["fragment"]["tag"] = fname
+    if str(fname or "") != tag_expected:
+        errors.append("片段里的 listener 名是 %r，期望 %r（tag 没落盘）"
+                      % (fname, tag_expected))
+
+# 监听地址：片段与 merge 产物里的 listen 必须等于请求值（不能只信模板/注入
+# 命令返回 0；错误地址会让内核 bind 失败，而 -t 未必拦）。
+if listen_expected:
+    flisten = fextra.get("listen")
+    ver["listen_addr"] = {"expected": listen_expected, "fragment": flisten}
+    if str(flisten or "").strip() != listen_expected:
+        errors.append("片段里的 listen 是 %r，期望 %r（监听地址没落盘）"
+                      % (flisten, listen_expected))
 
 # port：区间必须是**字符串** a-b（int 会掉进某种"好像也对"的错觉）
 port_mismatch = False
@@ -3055,6 +3254,11 @@ for path in clients:
         errors.append("客户端产物读不到 %s: %s" % (path, e))
 if enc_want and not cl:
     errors.append("没找到本次新建的客户端产物 —— 无法证明 encryption 成对落盘")
+if tag_expected and cl:
+    for c in cl:
+        if str(c.get("name") or "") != tag_expected:
+            errors.append("客户端产物 %s 里的节点名是 %r，期望 %r（tag 没同步到客户端）"
+                          % (c.get("config"), c.get("name"), tag_expected))
 
 # ---- fp / dest / self_sign 在客户端产物里的落点 ---------------------
 # 客户端产物是**独立文件**，服务端片段对了不代表它对了（生成器是两次 cat）。
@@ -3155,6 +3359,9 @@ else:
         errors.append("合并后的 port 是 %r，片段里是 %r" % (mport, fport))
     if enc_want and str(mdec or "") != dec_expected:
         errors.append("合并后的 decryption 与片段/内核产物不一致")
+    if listen_expected and str(ml.get("listen") or "").strip() != listen_expected:
+        errors.append("合并后的 listener listen 是 %r，期望 %r（监听地址没合并/落盘）"
+                      % (ml.get("listen"), listen_expected))
     # dest / certificate：merge.py 是**按键深合并**的，字段漏合并时片段有、
     # config.yaml 没有 —— 这种"半合并"只有回读合并产物才看得见。
     if dest_expected:
@@ -3219,6 +3426,10 @@ if "domain" in keys:
     eff["domain"] = (cl[0].get("sni") if cl else None)
 if "fingerprint" in keys:
     eff["fingerprint"] = (cl[0].get("fingerprint") if cl else None)
+if "tag" in keys:
+    eff["tag"] = fname
+if "listen_addr" in keys:
+    eff["listen_addr"] = fextra.get("listen")
 
 data = {
     "kernel": "mihomo",

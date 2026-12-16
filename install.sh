@@ -48,6 +48,133 @@ SRC_CACHE="${SRC_CACHE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/mihomo-core.src}"
 SRV_ROOT="${SRV_ROOT:-/root/catmi/mihomo}"
 CLI_ROOT="${CLI_ROOT:-/root/catmi/mihomo-client}"
 
+# ---- 非交互 / 自动化入口（K-03）----
+# 默认（无参数或纯 server/client）行为保持不变：装完直接进原生面板。
+# 自动化调用显式给动作 + --yes（--non-interactive 同义），不提问、不进面板、
+# 退出码可判定，关键步骤写日志，破坏性操作先备份。
+ACTION=""
+TARGET=""
+LEVEL=""
+ASSUME_YES=0
+NONINTERACTIVE=0
+NO_PANEL=0
+LOG_FILE="${LOG_FILE:-}"
+LOG_EXPLICIT=0
+UPDATE_CORE=0
+BACKUP_DIR="${BACKUP_DIR:-}"
+
+_install_usage() {
+    cat <<'USAGE'
+用法:
+  install.sh [server|client|all] [--no-panel] [--log FILE]
+  install.sh install                          # 交互安装菜单
+  install.sh update [--target server|client|all] [--core] [--yes] [--log FILE]
+  install.sh uninstall [--target server|client|all]
+                       [--level service|nodes|purge] [--yes]
+                       [--backup-dir DIR] [--log FILE]
+  install.sh --mode <server|client|all|install|update|uninstall> ...
+
+选项:
+  -y, --yes, --non-interactive  不提问（安装/更新不进面板；卸载必须带它）
+  --no-panel                    安装/更新后不进原生面板
+  --core                        与 update 一起用：同时更新 mihomo 内核二进制
+  --mode ACTION                 动作（等价于位置参数动作）
+  --target server|client|all    update/uninstall 的目标（默认：update=已装侧，uninstall=server）
+  --level service|nodes|purge   卸载档位：service=仅服务(默认，保留配置/证书/节点)
+                                nodes=再删节点配置；purge=彻底删除（先整目录备份）
+  --purge                       --level purge 的简写
+  --backup-dir DIR              卸载前备份存放目录（默认安装根同级的 backup-*）
+  --log FILE                    追加写操作日志（非交互默认 /var/log/mihomo-core-install.log）
+  -h, --help                    显示本帮助
+
+退出码: 0 成功 / 1 执行失败 / 2 参数错误 / 3 未安装或前置不满足
+USAGE
+}
+
+_arg_die() {
+    printf '\033[31m[Error]\033[0m %s\n' "$1" >&2
+    exit 2
+}
+
+_need_arg() {  # $1=选项 $2=剩余个数
+    if (( ${2:-0} < 2 )); then _arg_die "参数 $1 缺少值"; fi
+}
+
+while (( $# )); do
+    _arg="$1"
+    case "$_arg" in
+        server|client|all|install|panel|update|uninstall)
+            [[ -z "$ACTION" ]] || _arg_die "动作重复: $ACTION 与 $_arg"
+            ACTION="$_arg" ;;
+        --mode)       _need_arg --mode "$#"; ACTION="$2"; shift ;;
+        --mode=*)     ACTION="${_arg#*=}" ;;
+        --target)     _need_arg --target "$#"; TARGET="$2"; shift ;;
+        --target=*)   TARGET="${_arg#*=}" ;;
+        --level)      _need_arg --level "$#"; LEVEL="$2"; shift ;;
+        --level=*)    LEVEL="${_arg#*=}" ;;
+        --purge)      LEVEL="purge" ;;
+        --yes|-y|--non-interactive|--noninteractive)
+                      ASSUME_YES=1; NONINTERACTIVE=1 ;;
+        --no-panel)   NO_PANEL=1 ;;
+        --core)       UPDATE_CORE=1 ;;
+        --log)        _need_arg --log "$#"; LOG_FILE="$2"; LOG_EXPLICIT=1; shift ;;
+        --log=*)      LOG_FILE="${_arg#*=}"; LOG_EXPLICIT=1 ;;
+        --backup-dir) _need_arg --backup-dir "$#"; BACKUP_DIR="$2"; shift ;;
+        --backup-dir=*) BACKUP_DIR="${_arg#*=}" ;;
+        -h|--help)    _install_usage; exit 0 ;;
+        *) _install_usage >&2; _arg_die "未知参数: $_arg" ;;
+    esac
+    shift
+done
+
+case "$ACTION" in
+    ""|server|client|all|install|panel|update|uninstall) ;;
+    *) _arg_die "未知动作: $ACTION" ;;
+esac
+case "${TARGET:-}" in
+    ""|server|client|all) ;;
+    *) _arg_die "--target 只能是 server|client|all: $TARGET" ;;
+esac
+case "${LEVEL:-}" in
+    ""|service|nodes|purge|1|2|3) ;;
+    *) _arg_die "--level 只能是 service|nodes|purge: $LEVEL" ;;
+esac
+if (( NONINTERACTIVE )) && [[ -z "$ACTION" ]]; then
+    _arg_die "非交互模式必须明确动作（server|client|all|install|update|uninstall）"
+fi
+if (( NONINTERACTIVE )) && [[ "$ACTION" == "install" ]]; then
+    _arg_die "非交互安装请指定 server、client 或 all（install 是交互菜单）"
+fi
+if (( NONINTERACTIVE )); then
+    export MIHOMO_NONINTERACTIVE=1
+else
+    export MIHOMO_NONINTERACTIVE="${MIHOMO_NONINTERACTIVE:-0}"
+fi
+
+# 操作日志：只写关键动作 + 非交互/显式 --log 时把命令输出 tee 进去。
+_install_log() {
+    [[ -n "$LOG_FILE" ]] || return 0
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+_install_log_init() {
+    if [[ -z "$LOG_FILE" ]] && (( NONINTERACTIVE || LOG_EXPLICIT )); then
+        LOG_FILE="/var/log/mihomo-core-install.log"
+    fi
+    [[ -n "$LOG_FILE" ]] || return 0
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    touch "$LOG_FILE" 2>/dev/null || true
+    _install_log "==== install.sh $ACTION ${TARGET:+target=$TARGET} ${LEVEL:+level=$LEVEL} yes=$ASSUME_YES ===="
+}
+_run_logged() {
+    if [[ -n "$LOG_FILE" ]] && command -v tee >/dev/null 2>&1; then
+        local run_rc
+        "$@" 2>&1 | tee -a "$LOG_FILE"
+        run_rc=${PIPESTATUS[0]}
+        return "$run_rc"
+    fi
+    "$@"
+}
+
 # install.sh 是独立下载执行的, 拿不到 src/lib/ui.sh, 所以这几行在本地再写一份。
 # 颜色存**真正的 ESC 字节**: 存字面量时只有 printf "格式串"/echo -e 会解转义,
 # printf '%s' "$CYAN" 会原样打印反斜杠, 颜色全废。
@@ -454,7 +581,7 @@ fetch_tarball() { # <目标根目录>
 #   拉不下来的机器会装出一个少了命名迁移/落地检测的面板)。现在
 #   tools/check_manifest.sh 会把 install.sh 这份也机械比对, 不再靠"记得同步"。
 _FALLBACK_FILES=(
-    "src/lib/cdn.sh" "src/lib/cert.sh" "src/lib/cert_sync.sh" "src/lib/core_mgmt.sh"
+    "src/lib/cdn.sh" "src/lib/cert.sh" "src/lib/cert_sync.sh" "src/lib/cert_preflight.py" "src/lib/core_mgmt.sh"
     "src/lib/dl_route.sh" "src/lib/dns.sh" "src/lib/dns_edit.py"
     "src/lib/env.sh" "src/lib/envtool.py"
     "src/lib/fw.sh" "src/lib/lan_dispatch.sh" "src/lib/merge.py"
@@ -946,12 +1073,187 @@ smart_entry() {
     fi
 }
 
+# 安装/更新一侧：失败时把脚本回滚到操作前的备份（内核二进制由 core_install.sh
+# 自己的失败回滚负责）。$1=server|client
+install_side_checked() {
+    local side="$1" root bak="" rc=0
+    if [[ "$side" == "server" ]]; then root="$SRV_ROOT"; else root="$CLI_ROOT"; fi
+    if [[ -d "$root" && ( -d "$root/src" || -f "$root/kctl.sh" || -f "$root/src/server.sh" || -f "$root/src/client.sh" ) ]]; then
+        bak="$(backup_scripts "$root")"
+        _install_log "install($side) backup=${bak:-FAILED}"
+        [[ -n "$bak" ]] || warn "更新前备份失败（将不自动回滚脚本）: $root"
+    fi
+    if [[ "$side" == "server" ]]; then
+        ( install_server ) || rc=$?
+    else
+        ( install_client ) || rc=$?
+    fi
+    if (( rc != 0 )); then
+        _install_log "install($side) failed rc=$rc"
+        if [[ -n "$bak" ]]; then
+            if restore_scripts "$bak" "$root"; then
+                _install_log "install($side) scripts restored from $bak"
+                warn "安装失败，脚本已回滚到操作前的版本（备份: $bak）"
+            else
+                _install_log "install($side) scripts restore FAILED from $bak"
+                err "脚本回滚失败，请手工从 $bak 恢复: $root"
+            fi
+        fi
+    else
+        _install_log "install($side) ok"
+    fi
+    return "$rc"
+}
+
+# 更新脚本（--core 时连同内核一起走 core_install.sh）。只覆盖脚本/内核，
+# 不碰 conf/（节点与证书）；失败自动还原操作前的脚本备份。
+do_update() {
+    local target="${TARGET:-all}" rc=0 spec role root svc bak
+    local -a specs=()
+    case "$target" in
+        server) specs=("server:$SRV_ROOT") ;;
+        client) specs=("client:$CLI_ROOT") ;;
+        all)
+            [[ -d "$SRV_ROOT" ]] && specs+=("server:$SRV_ROOT")
+            [[ -d "$CLI_ROOT" ]] && specs+=("client:$CLI_ROOT") ;;
+    esac
+    if (( ${#specs[@]} == 0 )); then
+        err "没有找到可更新的安装（SRV_ROOT=$SRV_ROOT CLI_ROOT=$CLI_ROOT）"
+        return 3
+    fi
+    for spec in "${specs[@]}"; do
+        role="${spec%%:*}"; root="${spec#*:}"
+        if [[ ! -d "$root/src" ]]; then
+            err "更新目标不是已安装目录（缺 src/）: $root"
+            rc=3; continue
+        fi
+        _install_log "update($role) start root=$root core=$UPDATE_CORE"
+        bak="$(backup_scripts "$root")"
+        if [[ -z "$bak" ]]; then
+            err "更新前备份失败, 已中止: $root"
+            _install_log "update($role) backup FAILED"
+            rc=1; continue
+        fi
+        _install_log "update($role) backup=$bak"
+        if ! ( fetch_repo "$root" ); then
+            err "下载/落盘新版脚本失败: $root"
+            restore_scripts "$bak" "$root" && warn "已回滚脚本到: $bak"
+            _install_log "update($role) fetch failed; restored"
+            rc=1; continue
+        fi
+        if ! scripts_sane "$root"; then
+            err "新版脚本未通过语法检查，已回滚: $root"
+            restore_scripts "$bak" "$root" && warn "已回滚脚本到: $bak"
+            _install_log "update($role) syntax failed; restored"
+            rc=1; continue
+        fi
+        if (( UPDATE_CORE )); then
+            svc="mihomo"; [[ "$role" == "client" ]] && svc="mihomo-client"
+            _install_log "update($role) core_install start"
+            if ! ( INSTALL_DIR="$root" SERVICE_NAME="$svc" ROLE="$role" \
+                       MIHOMO_SKIP_IF_PRESENT=0 bash "$root/src/core_install.sh" ); then
+                err "内核更新失败, 回滚脚本: $root"
+                restore_scripts "$bak" "$root" && warn "已回滚脚本到: $bak"
+                _install_log "update($role) core_install failed; restored scripts"
+                rc=1; continue
+            fi
+        fi
+        _install_log "update($role) ok root=$root backup=$bak"
+        ok "已更新 $role: $root（脚本备份: $bak）"
+    done
+    return "$rc"
+}
+
+# 卸载：默认只卸服务并保留配置/证书/节点；nodes 再删节点；purge 彻底删除。
+# 任何档位都先备份（由 server.sh/client.sh 的 __uninstall 实现，备份失败即中止）。
+do_uninstall() {
+    local target="${TARGET:-server}" level="${LEVEL:-service}" rc=0 spec role root script lvl urc
+    local -a specs=()
+    case "$level" in
+        1) level=service ;; 2) level=nodes ;; 3) level=purge ;;
+    esac
+    case "$target" in
+        server) specs=("server:$SRV_ROOT") ;;
+        client) specs=("client:$CLI_ROOT") ;;
+        all) specs=("server:$SRV_ROOT" "client:$CLI_ROOT") ;;
+    esac
+    for spec in "${specs[@]}"; do
+        role="${spec%%:*}"; root="${spec#*:}"
+        script="$root/src/${role}.sh"
+        if [[ ! -f "$script" ]]; then
+            err "找不到卸载入口 $script（该侧未安装？）"
+            (( rc == 0 )) && rc=3
+            continue
+        fi
+        lvl="$level"
+        if [[ "$role" == "client" ]]; then
+            case "$level" in
+                nodes) err "客户端没有 nodes 档位（用 service 或 purge）"; (( rc == 0 )) && rc=2; continue ;;
+                purge) lvl="purge" ;;
+                *)     lvl="service" ;;
+            esac
+        fi
+        if (( ASSUME_YES )); then
+            local -a uargs=(__uninstall --mode "$lvl" --yes)
+            [[ -n "$BACKUP_DIR" ]] && uargs+=(--backup-dir "$BACKUP_DIR")
+            _install_log "uninstall($role) start level=$lvl root=$root"
+            if [[ "$role" == "server" ]]; then
+                ( SRV_ROOT="$root" bash "$script" "${uargs[@]}" ); urc=$?
+            else
+                ( CLI_ROOT="$root" bash "$script" "${uargs[@]}" ); urc=$?
+            fi
+            if (( urc != 0 )); then
+                err "卸载失败 ($role): 退出码 $urc"
+                _install_log "uninstall($role) failed rc=$urc"
+                rc=$urc
+            else
+                _install_log "uninstall($role) ok"
+            fi
+        else
+            if [[ -t 0 ]]; then
+                # 原生交互卸载面板（保留原行为）
+                if [[ "$role" == "server" ]]; then
+                    ( SRV_ROOT="$root" bash "$script" uninstall ); urc=$?
+                else
+                    ( CLI_ROOT="$root" bash "$script" uninstall ); urc=$?
+                fi
+                (( urc == 0 )) || rc=$urc
+            else
+                err "非交互环境卸载必须加 --yes（--level service|nodes|purge）"
+                (( rc == 0 )) && rc=2
+            fi
+        fi
+    done
+    return "$rc"
+}
+
 # 面板里的"切换到另一端"会以 `install.sh client` / `install.sh server` 回来,
 # 所以这两条子命令必须既能装也能进 —— 装完直接进, 已装则直接进。
-case "${1:-}" in
-    server)  install_server; enter_panel "$SRV_ROOT" server.sh ;;
-    client)  install_client; enter_panel "$CLI_ROOT" client.sh ;;
-    all)     install_server; install_client; enter_panel "$CLI_ROOT" client.sh ;;
+_install_log_init
+run_rc=0
+case "$ACTION" in
+    server)
+        _run_logged install_side_checked server || run_rc=$?
+        if (( run_rc == 0 && NO_PANEL == 0 && NONINTERACTIVE == 0 )); then
+            enter_panel "$SRV_ROOT" server.sh
+        fi ;;
+    client)
+        _run_logged install_side_checked client || run_rc=$?
+        if (( run_rc == 0 && NO_PANEL == 0 && NONINTERACTIVE == 0 )); then
+            enter_panel "$CLI_ROOT" client.sh
+        fi ;;
+    all)
+        _run_logged install_side_checked server || run_rc=$?
+        if (( run_rc == 0 )); then
+            _run_logged install_side_checked client || run_rc=$?
+        fi
+        if (( run_rc == 0 && NO_PANEL == 0 && NONINTERACTIVE == 0 )); then
+            enter_panel "$CLI_ROOT" client.sh
+        fi ;;
     install) menu ;;        # 想强制走安装菜单时用 (不给就按已装情况智能进)
+    panel)   smart_entry ;;
+    update)  _run_logged do_update || run_rc=$? ;;
+    uninstall) _run_logged do_uninstall || run_rc=$? ;;
     *)       smart_entry ;;
 esac
+exit "$run_rc"

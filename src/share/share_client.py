@@ -263,6 +263,13 @@ def cmd_delete(a):
     return 0
 
 
+def cmd_rotate(a):
+    """原子换 token: content/meta/TTL/次数全部留在服务端原地保留。"""
+    data = api_ok("POST", "/api/v1/shares/%s/rotate?provider=%s" % (a.token, PROVIDER))
+    print(json.dumps(data, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=True)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -275,6 +282,7 @@ def main() -> int:
     p = sub.add_parser("list"); p.add_argument("--type", default=""); p.set_defaults(fn=cmd_list)
     p = sub.add_parser("get"); p.add_argument("--token", required=True); p.set_defaults(fn=cmd_get)
     p = sub.add_parser("delete"); p.add_argument("--token", required=True); p.set_defaults(fn=cmd_delete)
+    p = sub.add_parser("rotate"); p.add_argument("--token", required=True); p.set_defaults(fn=cmd_rotate)
 
     p = sub.add_parser("create")
     p.add_argument("--type", required=True)

@@ -9,7 +9,8 @@
 # 用法:
 #   install-preset.sh [-f FILE] [--preset NAME] [--proto P] [--port N] [--domain D]
 #                     [--tag-prefix S] [--tier loopback|public] [--count N]
-#                     [--cdn off|argo|nginx] [--on-exist reuse|recreate]
+#                     [--cdn none|auto|nginx|argo] [--cdn-fallback fail|skip]
+#                     [--cert-path FILE --key-path FILE] [--on-exist reuse|recreate]
 #                     [--cdn-remove SLUG]
 #                     [--profile NAME [--include-internal] | --list-profiles]
 #                     [--dry-run] [--json] [--force] [-h|--help]
@@ -22,7 +23,9 @@
 #   src/conf/all.sh --quick，并回读落盘 YAML 复核）。本脚本只做四件事：
 #     ① 默认值 + 参数解析（+ 协议名→档位名解析，也走 kctl 的 schema 回执）
 #     ② 编排（循环建 N 个 / 幂等复用 / 失败逐个记账）
-#     ③ 入口（--cdn nginx 写 Nginx 片段并 reload；--cdn argo 只声明意图）
+#     ③ 入口（--cdn nginx 写 Nginx 片段并 reload；--cdn argo 只声明意图；
+#        --cdn auto 只读探测，有可用 nginx+受信证书才选 nginx，否则 none，
+#        绝不安装 nginx/Argo、不登录不建隧道）
 #     ④ 回执（统一信封 + 退出码）
 #   一旦在这里手拼 YAML/JSON 配置，就会出现第二份真源 —— 那正是本项目
 #   历史上 10+ 次事故的共同形状（面板全绿、节点连不上）。
@@ -52,14 +55,12 @@
 #   · 组合里的 @loopback / @public 后缀 = 该档的建议监听形态（见 profiles.conf 头注）；
 #     用户显式给了 --tier（或 -f 里写了 TIER）时以用户为准，后缀不生效。
 #
-# 关于 tier=loopback（mihomo 的真实情况，别被注释骗了）:
-#   all.sh 的生成器把 `listen: "0.0.0.0"` 写死在模板里（19 处），**没有任何
-#   ALL_* 参数能改监听地址** —— ALL_LISTEN_PORT 只改端口，不改地址；已逐处
-#   核对。src/lib/cdn.sh 头部那句"CDN 模式下节点只监听 127.0.0.1"也没有任何
-#   代码实现它。所以 loopback 只能：create 之后把片段里那一行 listen 改成
-#   127.0.0.1，再走**内核自己的** m_sync_reload（merge.py → validate.py →
-#   mihomo -t → reload，src/lib/env.sh:1522）落地。回执写 listen_patched=true
-#   并给 warning —— 不假装这是 all.sh 的某个档位。
+# 关于 tier=loopback:
+#   kctl create 现在有 listen_addr 字段（写 all.sh 的 ALL_LISTEN_ADDR，生成后
+#   由 m_apply_listen_addr 注入并回读校验），但本脚本的 --tier 仍沿用既有契约：
+#   create 之后把片段里那一行 listen 改成 127.0.0.1，再走**内核自己的**
+#   m_sync_reload（merge.py → validate.py → mihomo -t → reload，src/lib/env.sh）
+#   落地。回执写 listen_patched=true 并给 warning —— 不假装这是内核的某个档位。
 #
 # 退出码（契约 §5）:
 #   0 成功 ｜ 2 参数错误 ｜ 3 不支持（缺依赖/内核未装/本机无 nginx）
@@ -126,6 +127,8 @@ PROFILE_DEF_ORDER=()      # 定义顺序（--list-profiles 按它输出，不按
 PROFILE_KIND="tcp"
 P_TAGBASE="pcc"
 P_TABLE=""
+PCC_ALL_META=""
+PCC_ALL_META_DONE=0
 NG_FAIL_CODE=""
 NG_FAIL_MSG=""
 NG_FAIL_RC=""
@@ -274,7 +277,8 @@ PY
 # `PROTO=vless`（CLI 层高于文件层），而不是被反压。
 # =============================================================
 PCC_KEYS="PRESET PROFILE PROTO TIER PORT DOMAIN TAG_PREFIX COUNT CDN_MODE ON_EXIST \
-NGINX_MODE NGINX_CERT NGINX_KEY SELF_SIGN REALITY_DEST CLIENT_FP ENC"
+NGINX_MODE NGINX_CERT NGINX_KEY SELF_SIGN REALITY_DEST CLIENT_FP ENC \
+CDN_FALLBACK CERT_PATH KEY_PATH"
 
 pcc_key_allowed() {
     local k
@@ -499,6 +503,48 @@ pcc_get() {  # $1=KEY ；stdout=值，全层都没设时返回 1
     return 1
 }
 
+# 统一证书预检（vendored cert_preflight.py：与 PCC/xray/sing-box 同一份规则）。
+pcc_cert_profile() {
+    case "$P_CDN" in
+        nginx) printf 'nginx' ;;
+        argo)  printf 'argo' ;;
+        *)     printf 'direct' ;;
+    esac
+}
+pcc_cert_preflight() { # <profile> → stdout JSON
+    python3 "$SELF_DIR/src/lib/cert_preflight.py" \
+        --cert "$P_CERT_PATH" --key "$P_KEY_PATH" --domain "$P_DOMAIN" \
+        --profile "$1"
+}
+pcc_cert_require() { # <profile>
+    [[ -n "$P_CERT_PATH" ]] || {
+        if [[ "$1" == "nginx" && -z "$P_NGCERT" ]]; then
+            pcc_fail CERT_MISSING "--cdn nginx 需要 --cert-path/--key-path（或 NGINX_CERT/NGINX_KEY）" \
+                '{"field":"cert_path"}' 6
+        fi
+        return 0
+    }
+    local out code reason
+    out="$(pcc_cert_preflight "$1")" || {
+        code="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("code") or "CERT_INVALID")
+except Exception: print("CERT_INVALID")' "$out")"
+        reason="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("reason") or "")
+except Exception: print("")' "$out")"
+        pcc_fail CERT_INVALID "证书预检失败 [$code]：$reason" '{"field":"cert_path"}' 6
+    }
+    python3 - "$out" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    raise SystemExit(0)
+for w in (d.get("warnings") or []):
+    print("  [WARN] " + str(w), file=sys.stderr)
+PY
+}
+
 # =============================================================
 # 三、参数解析
 #
@@ -537,6 +583,9 @@ while (( $# )); do
         --tier)        need_value --tier "$#" "${2:-}";       printf -v V_c_TIER '%s' "$2"; shift ;;
         --count)       need_value --count "$#" "${2:-}";      printf -v V_c_COUNT '%s' "$2"; shift ;;
         --cdn)         need_value --cdn "$#" "${2:-}";        printf -v V_c_CDN_MODE '%s' "$2"; shift ;;
+        --cdn-fallback) need_value --cdn-fallback "$#" "${2:-}"; printf -v V_c_CDN_FALLBACK '%s' "$2"; shift ;;
+        --cert-path)   need_value --cert-path "$#" "${2:-}"; printf -v V_c_CERT_PATH '%s' "$2"; shift ;;
+        --key-path)    need_value --key-path "$#" "${2:-}";  printf -v V_c_KEY_PATH '%s' "$2"; shift ;;
         --on-exist)    need_value --on-exist "$#" "${2:-}";   printf -v V_c_ON_EXIST '%s' "$2"; shift ;;
         --cdn-remove)  need_value --cdn-remove "$#" "${2:-}"; CLI_REMOVE_SLUG="$2"; shift ;;
         --profile)     need_value --profile "$#" "${2:-}";         printf -v V_c_PROFILE '%s' "$2"; shift ;;
@@ -582,6 +631,12 @@ P_DOMAIN="$(pcc_get DOMAIN || true)"
 P_TAG="$(pcc_get TAG_PREFIX || true)";    P_TAG="${P_TAG:-pcc}"
 P_COUNT="$(pcc_get COUNT || true)";       P_COUNT="${P_COUNT:-1}"
 P_CDN="$(pcc_get CDN_MODE || true)";      P_CDN="${P_CDN:-off}"
+P_CDN_REQ="$P_CDN"
+P_CDN_DEGRADED=0
+P_CDN_SKIP_REASON=""
+P_CDNFB="$(pcc_get CDN_FALLBACK || true)"; P_CDNFB="${P_CDNFB:-fail}"
+P_CERT_PATH="$(pcc_get CERT_PATH || true)"
+P_KEY_PATH="$(pcc_get KEY_PATH || true)"
 P_ONEXIST="$(pcc_get ON_EXIST || true)";  P_ONEXIST="${P_ONEXIST:-reuse}"
 P_NGMODE="$(pcc_get NGINX_MODE || true)"; P_NGMODE="${P_NGMODE:-auto}"
 P_NGCERT="$(pcc_get NGINX_CERT || true)"
@@ -611,7 +666,14 @@ if [[ -n "$P_PROFILE_SET" ]]; then
 fi
 
 case "$P_TIER" in loopback|public) ;; *) bad "tier 只能是 loopback|public：$P_TIER" tier ;; esac
-case "$P_CDN" in off|argo|nginx) ;; *) bad "cdn 只能是 off|argo|nginx：$P_CDN" cdn ;; esac
+case "$P_CDN" in off|none|auto|argo|nginx) ;; *) bad "cdn 只能是 none|auto|nginx|argo（off 兼容）：$P_CDN" cdn ;; esac
+[[ "$P_CDN" == "none" ]] && P_CDN="off"
+case "$P_CDNFB" in fail|skip) ;; *) bad "cdn-fallback 只能是 fail|skip：$P_CDNFB" cdn_fallback ;; esac
+if [[ -n "$P_CERT_PATH" || -n "$P_KEY_PATH" ]]; then
+    [[ -n "$P_CERT_PATH" && -n "$P_KEY_PATH" ]] || bad "cert-path 与 key-path 必须成对给出" cert_path
+    [[ -f "$P_CERT_PATH" ]] || bad "cert-path 不存在：$P_CERT_PATH" cert_path
+    [[ -f "$P_KEY_PATH" ]] || bad "key-path 不存在：$P_KEY_PATH" key_path
+fi
 case "$P_ONEXIST" in reuse|recreate) ;; *) bad "on-exist 只能是 reuse|recreate：$P_ONEXIST" on_exist ;; esac
 case "$P_NGMODE" in auto|host|docker) ;; *) bad "NGINX_MODE 只能是 auto|host|docker：$P_NGMODE" nginx_mode ;; esac
 if ! [[ "$P_COUNT" =~ ^[0-9]+$ ]] || (( P_COUNT < 1 || P_COUNT > 20 )); then
@@ -645,6 +707,15 @@ if [[ -n "$P_NGCERT" || -n "$P_NGKEY" ]]; then
     [[ -f "$P_NGCERT" ]] || bad "NGINX_CERT 不存在：$P_NGCERT" nginx_cert
     [[ -f "$P_NGKEY" ]]  || bad "NGINX_KEY 不存在：$P_NGKEY" nginx_key
 fi
+
+# 证书预检：显式给了证书就不允许静默回退自签/扫描。
+case "$P_CDN" in
+    # nginx 的证书缺失错误延后到 nginx 探测之后：没有 nginx 时应先报 UNSUPPORTED(3)，
+    # 而不是拿"缺证书"盖住真正的环境原因。显式给了 --cert-path 仍在这里预检。
+    nginx) [[ -n "$P_CERT_PATH" ]] && pcc_cert_require nginx ;;
+    argo)  pcc_cert_require argo ;;
+    *)     pcc_cert_require direct ;;
+esac
 
 # =============================================================
 # 四、内核（kctl）就绪判定 + 协议名→档位解析
@@ -686,7 +757,62 @@ P_PROTOS="$(printf '%s' "$_caps" | pcc_json_get 'data/commands/server.node.creat
 [[ -z "$P_PROTOS" ]] && P_PROTOS="vless reality hysteria2 tuic"
 
 P_TABLE=""
-pcc_build_proto_table() {  # 协议名 → 档位（现读 schema 回执；读不到就不编）
+# ------------------------------------------------------------------
+# 一次 kctl 调用取全量档位元数据（K-09：--list-profiles 曾每档调一次 schema，
+# 28 档串行 60 秒以上超时）。kctl `server node schema --all` 用同一套内部
+# helper 现算所有 gen 的 proto / listener_type / require，不再逐档 fork。
+# 失败时退回旧的逐协议调用（结果不变，只是慢）—— 不编任何映射。
+# ------------------------------------------------------------------
+pcc_load_all_meta() {
+    (( PCC_ALL_META_DONE )) && { [[ -n "${P_TABLE:-}" ]]; return; }
+    PCC_ALL_META_DONE=1
+    PCC_ALL_META="$(pcc_kctl server node schema --all 2>/dev/null || true)"
+    [[ -n "$PCC_ALL_META" ]] || return 1
+    local kind a b c d e cert
+    while IFS=$'\t' read -r kind a b c d e; do
+        [[ -n "$kind" ]] || continue
+        case "$kind" in
+            A)
+                P_TABLE="${P_TABLE:-}${a}"$'\t'"${b}"$'\n' ;;
+            G)
+                case "$e" in
+                    0) cert=none ;;
+                    1) cert=self ;;
+                    2) cert=trusted ;;
+                    *) cert=unknown ;;
+                esac
+                # G 行: gen / proto / listener_type / require_tls
+                TIER_META["$a"]="${b}|${cert}" ;;
+        esac
+    done < <(printf '%s' "$PCC_ALL_META" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+d = (d or {}).get("data") or {}
+for p, g in (d.get("aliases") or {}).items():
+    print("A\t%s\t%s" % (p, g))
+for g, meta in (d.get("gens") or {}).items():
+    req = meta.get("require") or {}
+    print("G\t%s\t%s\t%s\t%s\t%s" % (
+        g, meta.get("proto") or "", meta.get("listener_type") or "",
+        req.get("reality", False), req.get("tls", None)))
+')
+    [[ -n "${P_TABLE:-}" ]] || return 1
+    return 0
+}
+
+pcc_ensure_proto_table() {
+    [[ -n "${P_TABLE:-}" ]] && return 0
+    pcc_load_all_meta || true
+    [[ -n "${P_TABLE:-}" ]] && return 0
+    # 旧路径兜底（kctl 不支持 --all 或调用失败时）；逐协议问，结果同源。
+    P_TABLE="$(pcc_build_proto_table)"
+    return 0
+}
+
+pcc_build_proto_table() {  # 协议名 → 档位（旧的逐协议回退；读不到就不编）
     local p g
     for p in $P_PROTOS; do
         g="$(pcc_kctl server node schema --proto "$p" | pcc_json_get data/gen || true)"
@@ -740,7 +866,15 @@ pcc_tier_meta_for() {  # $1=档位 → 设 TIER_PROTO（空=不知道）/ TIER_C
         TIER_CERT="${TIER_META[$t]##*|}"
         return 0
     fi
-    if [[ -z "${P_TABLE:-}" ]]; then P_TABLE="$(pcc_build_proto_table)"; fi
+    # 先尝试一次性的全量元数据（覆盖所有 gen）；失败再走逐档兜底。
+    if pcc_load_all_meta; then
+        if [[ -n "${TIER_META[$t]+x}" ]]; then
+            TIER_PROTO="${TIER_META[$t]%%|*}"
+            TIER_CERT="${TIER_META[$t]##*|}"
+            return 0
+        fi
+    fi
+    pcc_ensure_proto_table
     # ① 档位正好是某条协议名的默认档位（reality / hysteria2 / tuicv5）→ 用协议名，
     #    它比 listener_type 更准（reality 的 listener_type 是 vless，会把 REALITY 说成 vless）。
     proto="$(pcc_proto_of_profile "$t" || true)"
@@ -779,8 +913,8 @@ pcc_list_profiles() {  # 只读：列所有 profile + 每档的协议名/监听�
             "{\"step\":\"list_profiles\",\"file\":\"${SELF_DIR}/presets/profiles.conf\"}" 3
     fi
     lst="$(mktemp)"
-    # 先在**主 shell** 里把协议名对照表建好（4 次 kctl）；放进下面的循环里会白跑 N 遍
-    if [[ -z "${P_TABLE:-}" ]]; then P_TABLE="$(pcc_build_proto_table)"; fi
+    # 先在**主 shell** 里把全量元数据建好（1 次 kctl，缓存所有档位）
+    pcc_ensure_proto_table
     for k in ${PROFILE_DEF_ORDER[@]+"${PROFILE_DEF_ORDER[@]}"}; do
         [[ "$k" == *_DESC ]] && continue
         name="$(printf '%s' "${k#PROFILE_}" | tr 'A-Z' 'a-z')"
@@ -884,7 +1018,7 @@ if [[ -z "$P_PROFILE_SET" ]]; then
     P_PROFILE=""
     _isp=0
     for _p in $P_PROTOS; do [[ "$_p" == "$P_SELECT" ]] && { _isp=1; break; }; done
-    P_TABLE="$(pcc_build_proto_table)"
+    pcc_ensure_proto_table
     if (( _isp )); then
         P_PROTO="$P_SELECT"
         P_PROFILE="$(pcc_profile_of_proto "$P_PROTO" || true)"
@@ -986,6 +1120,8 @@ pcc_emit() {  # $1=ok(0|1) $2=code $3=message
     D_NGHOST="$P_NG_HOST" D_NGSITE="$P_NG_SNIPPET" D_NGEXIST="$P_NG_EXISTING" \
     D_NGUP="$P_NG_UPSTREAM" D_NGHTTP="$P_NG_HTTP" D_NGAPPLIED="$P_NG_APPLIED" \
     D_NGWHY="$P_NG_REASON" D_VER="$P_VER" \
+    D_CDNREQ="$P_CDN_REQ" D_CDNFB="${P_CDNFB:-fail}" \
+    D_CDNDEG="$P_CDN_DEGRADED" D_CDNSKIP="$P_CDN_SKIP_REASON" \
     python3 - <<'PY'
 import json, os
 
@@ -1051,6 +1187,10 @@ allw = [m for v in warns.values() for m in v]
 cdn = {
     "mode": g("D_CDN", "off"),
     "applied": truthy(g("D_NGAPPLIED", "false")),
+    "requested": g("D_CDNREQ", "") or g("D_CDN", "off"),
+    "fallback": g("D_CDNFB", "fail"),
+    "degraded": truthy(g("D_CDNDEG", "0")),
+    "skipped": ([g("D_CDNSKIP")] if g("D_CDNSKIP") else []),
     "host": g("D_NGHOST", "none") or "none",
     "snippet": g("D_NGSITE") or None,
     "existing_sites": [x for x in g("D_NGEXIST").split("\n") if x],
@@ -1238,6 +1378,7 @@ pcc_create_one() {  # $1=序号(0基) $2=目标端口(可空) ；成功 0 / 失�
     [[ -n "$want_port" ]]  && cargs+=(--port "$want_port")
     [[ -n "$P_DOMAIN" ]]   && cargs+=(--domain "$P_DOMAIN")
     [[ -n "$P_PARAMS" ]]   && cargs+=(--params "$P_PARAMS")
+    [[ -n "$P_CERT_PATH" ]] && cargs+=(--cert-file "$P_CERT_PATH" --key-file "$P_KEY_PATH")
     out="$(pcc_kctl "${cargs[@]}")"; rc=$?
     if [[ -s "$PCC_ERRF" ]]; then sed 's/\x1b\[[0-9;]*m//g' "$PCC_ERRF" >&2; fi
     : > "$PCC_ERRF"
@@ -1860,6 +2001,38 @@ if [[ "$P_CDN" == "argo" && "$P_TIER" != "loopback" ]]; then
     P_TIER="loopback"
 fi
 
+# --cdn auto：只读探测。有 nginx + 域名 + 可用证书（受信）才选 nginx；否则 off。
+# 绝不安装 nginx、绝不登录/创建/启动 Argo。
+AUTO_CDN_REASON=""
+if [[ "$P_CDN" == "auto" ]]; then
+    _auto_ok=0
+    if [[ -z "$P_DOMAIN" ]]; then
+        AUTO_CDN_REASON="缺 --domain"
+    elif [[ -z "$P_CERT_PATH" && -z "$P_NGCERT" ]]; then
+        AUTO_CDN_REASON="缺 --cert-path/--key-path（或 NGINX_CERT/NGINX_KEY）"
+    elif ! pcc_ng_detect; then
+        AUTO_CDN_REASON="本机没有可用的 nginx"
+    elif ! pcc_ng_probe_conf; then
+        AUTO_CDN_REASON="找不到 nginx 的 conf.d 目录"
+    else
+        _auto_ok=1
+        if [[ -n "$P_CERT_PATH" ]]; then
+            _auto_out="$(pcc_cert_preflight nginx)" || {
+                _auto_ok=0
+                AUTO_CDN_REASON="证书预检失败（nginx/CDN 需要受信证书）"
+            }
+        fi
+    fi
+    if [[ "$_auto_ok" == "1" ]]; then
+        P_CDN="nginx"
+        P_TIER="loopback"
+        P_CDN_AUTO_SELECTED="nginx"
+    else
+        P_CDN="off"
+        P_CDN_AUTO_SELECTED="none"
+    fi
+fi
+
 if [[ "$DRY_RUN" == "1" ]]; then
     pcc_dry_run_report
     if [[ -n "$P_PROFILE_SET" ]]; then
@@ -1880,7 +2053,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
         P_TIER="$(pcc_join_tiers "$_dry_tiers")"
         if (( _dry_loop )); then
             P_LISTEN_PATCHED=1
-            warn_global "tier=loopback：all.sh 没有监听地址参数，install-preset 会改写片段里的 listen 为 127.0.0.1 再走内核 m_sync_reload"
+            warn_global "tier=loopback：install-preset 会把片段里的 listen 改写为 127.0.0.1 再走内核 m_sync_reload"
             [[ "$P_CDN" == "off" ]] && \
                 warn_global "tier=loopback + cdn=off：回源档只在 127.0.0.1 上听，外部无法直连（要对外直连的档位在 profiles.conf 里标 @public）"
         fi
@@ -1910,6 +2083,20 @@ if [[ "$DRY_RUN" == "1" ]]; then
 fi
 
 # ---- 真跑：--cdn nginx 先探 nginx（早失败早退，不留半个节点）----
+if [[ "$P_CDN" == "nginx" && "$P_CDNFB" == "skip" ]]; then
+    _pre_why=""
+    if ! pcc_ng_detect; then
+        _pre_why="本机没有可用的 nginx"
+    elif ! pcc_ng_probe_conf; then
+        _pre_why="找不到 nginx 的 conf.d 目录"
+    elif [[ -z "$P_DOMAIN" ]]; then
+        _pre_why="缺 --domain"
+    fi
+    if [[ -n "$_pre_why" ]]; then
+        pcc_warn "--cdn nginx 预检失败，按 --cdn-fallback=skip 跳过 CDN 入口: $_pre_why"
+        P_CDN_SKIP_REASON="$_pre_why"; P_CDN_DEGRADED=1; P_CDN="off"
+    fi
+fi
 if [[ "$P_CDN" == "nginx" ]]; then
     if ! pcc_ng_detect; then
         pcc_fail UNSUPPORTED "本机没有可用的 nginx（host 模式要 nginx 可执行 + /etc/nginx/nginx.conf；docker 模式要 nginx 容器）" \
@@ -2159,7 +2346,12 @@ if [[ "$P_CDN" == "nginx" && $FAILED -eq 0 ]]; then
         fi
         dupcheck="${dupcheck}|$tr:$path|"
         [[ -z "$upstream" ]] && upstream="127.0.0.1:$port"
-        one="$(cdn_render_location "    " "$tag" "$port" "$tr" "$path" 1 2>/dev/null)"
+        _ocert="$(awk '/^[[:space:]]*certificate:/{gsub(/["\047]/,"",$2); print $2; exit}' "$frag" 2>/dev/null)"
+        if [[ -n "$_ocert" ]] && declare -F pcc_ng_in_container >/dev/null 2>&1; then
+            _ocert_c="$(pcc_ng_in_container "$_ocert" 2>/dev/null)" || _ocert_c=""
+            [[ -n "$_ocert_c" ]] && _ocert="$_ocert_c"
+        fi
+        one="$(cdn_render_location "    " "$tag" "$port" "$tr" "$path" 1 "$_ocert" "$P_DOMAIN" 2>/dev/null)"
         one="${one//\$connection_upgrade/\$pcc_connection_upgrade}"
         locs="${locs}${one}"$'\n'
         if [[ -z "$cert_h" ]] && ! grep -q 'reality-config:' "$frag" 2>/dev/null; then
@@ -2174,15 +2366,39 @@ if [[ "$P_CDN" == "nginx" && $FAILED -eq 0 ]]; then
             "{\"step\":\"cdn_nginx\",\"profile\":\"$P_PROFILE\",\"field\":\"cert\"}" 6
     fi
     [[ -z "$locs" ]] && pcc_fail INTERNAL "没有可渲染的 location（节点都没建成？）" '{"step":"cdn_nginx"}' 1
-    if ! pcc_ng_apply "$P_DOMAIN" "$cert_h" "$key_h" "$locs" "$upstream"; then
+    # 证书预检：--cdn nginx 默认要求受信 CA / Cloudflare Origin CA；自签必须显式
+    # 走回退或换证书，不能只判"文件存在"。
+    _cdn_apply=1
+    _cert_pf="$(python3 "$SELF_DIR/src/lib/cert_preflight.py" \
+        --cert "$cert_h" --key "$key_h" --domain "$P_DOMAIN" --profile nginx 2>/dev/null)" || {
+        _why="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("reason") or "证书预检失败")
+except Exception: print("证书预检失败")' "${_cert_pf:-{}}")"
+        _cdn_apply=0
+        P_NG_APPLIED="false"; P_NG_REASON="$_why"
+        if [[ "$P_CDNFB" == "skip" ]]; then
+            pcc_warn "--cdn nginx 证书预检失败，按 --cdn-fallback=skip 跳过 CDN 入口: $_why"
+            P_CDN_SKIP_REASON="$_why"; P_CDN_DEGRADED=1
+        else
+            pcc_fail CERT_UNTRUSTED "证书预检失败：$_why" \
+                "{\"step\":\"cdn_nginx\",\"field\":\"cert\"}" 6
+        fi
+    }
+    if [[ "$_cdn_apply" == "1" ]] && ! pcc_ng_apply "$P_DOMAIN" "$cert_h" "$key_h" "$locs" "$upstream"; then
         # 节点已经建好了，只是入口没挂上：回**完整信封**（带 nodes[]），
         # 退出码非 0。这样调用方知道"节点在、入口不在"，不会重复建节点。
         P_NG_APPLIED="false"
         : "${NG_FAIL_CODE:=INTERNAL}"
         : "${NG_FAIL_MSG:=nginx 入口未挂上}"
         : "${NG_FAIL_RC:=1}"
-        pcc_emit 0 "$NG_FAIL_CODE" "$NG_FAIL_MSG"
-        exit "$NG_FAIL_RC"
+        if [[ "$P_CDNFB" == "skip" ]]; then
+            pcc_warn "--cdn nginx 落地失败，按 --cdn-fallback=skip 跳过 CDN 入口: $NG_FAIL_MSG"
+            P_CDN_SKIP_REASON="$NG_FAIL_MSG"
+            P_CDN_DEGRADED=1
+        else
+            pcc_emit 0 "$NG_FAIL_CODE" "$NG_FAIL_MSG"
+            exit "$NG_FAIL_RC"
+        fi
     fi
 fi
 
@@ -2191,7 +2407,7 @@ if [[ "$P_CDN" == "argo" ]]; then
     P_NG_UPSTREAM="127.0.0.1:$(awk -F'|' 'NR==1{print $3}' "$NODE_CTX")"
     P_NG_APPLIED="false"
     P_NG_HOST="none"
-    P_NG_REASON="隧道与域名回写由 PCC 负责（本脚本不起 cloudflared、不碰 argo 状态）"
+    P_NG_REASON="内核不自动登录/创建/启动 Argo 隧道，也不写域名；需要 PCC 用已有授权隧道调用 tunnel attach（--argo-tunnel/--argo-host + landing 登记）。本脚本只把节点摆成 127.0.0.1 回源形态，不起 cloudflared、不碰 argo 状态"
     warn_global "cdn=argo：节点按回源形态（tier=loopback）建好，upstream=$P_NG_UPSTREAM；隧道请由 PCC 挂"
 fi
 

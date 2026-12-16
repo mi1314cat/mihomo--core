@@ -542,6 +542,13 @@ m_with_flag() {
 
 m_node_tag() {
     local proto="$1" idx="$2" form="${3:-plain}"
+    # 单节点自定义名称（kctl create --params tag）：覆盖自动命名。只在**调用方
+    # 明确给出**时生效（正常路径不设这个变量，命中不了任何旧行为）。合法性由
+    # kctl 在调生成器之前校验（只允许 [A-Za-z0-9._-]，这里不再二次解释）。
+    if [[ -n "${M_NODE_TAG_OVERRIDE:-}" ]]; then
+        printf '%s\n' "$M_NODE_TAG_OVERRIDE"
+        return 0
+    fi
     # 第 4 个之后**全部**并进 extra, 不能只取 $4。
     #
     # 原来只读 "$4", 而调用方写的是 m_node_tag VLESS 3 tls XHTTP CDN —— "CDN"
