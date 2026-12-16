@@ -67,26 +67,26 @@ jq_py 'd["data"]["fields"][0]["name"] == "port" and d["data"]["fields"][0]["type
 # R5-M: vless 档位 = vless-ws（TLS+WS）：字段表 = port/enc/fp/self_sign。
 # dest 不在里面 —— vless-ws 没有 reality 段（谁把 dest 塞进来，下一段 C 的
 # 生成器交叉核对会当场抓出来）。
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "enc", "fp", "self_sign"]' \
-      "vless: 字段表 = [port, enc, fp, self_sign]（顺序即渲染顺序）"
-jq_py 'd["data"]["field_keys"] == ["port", "enc", "fp", "self_sign"] and d["data"]["meta"]["field_keys"] == d["data"]["field_keys"]' \
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "enc", "fp", "self_sign", "domain", "preset"]' \
+      "vless: 字段表 = [port, enc, fp, self_sign, domain, preset]（顺序即渲染顺序）"
+jq_py 'd["data"]["field_keys"] == ["port", "enc", "fp", "self_sign", "domain", "preset"] and d["data"]["meta"]["field_keys"] == d["data"]["field_keys"]' \
       "vless: field_keys 与 fields 同序，且 meta 里有同一份（PCC 只透传 meta）"
 jq_py 'd["data"]["fields"][1]["type"] == "bool" and d["data"]["fields"][1]["default"] is False and d["data"]["fields"][1].get("advanced") is True' \
       "vless: enc 是 bool / 默认 false / advanced"
-jq_py 'd["data"]["protocols"] == ["vless", "reality", "hysteria2", "tuic"]' \
-      "schema.protocols 只列已接通的四个（R5-M 加入 reality）"
+jq_py 'd["data"]["protocols"] == ["vless", "reality", "trojan", "hysteria2", "tuic", "anytls", "vmess", "shadowsocks", "snell", "mieru", "sudoku"]' \
+      "schema.protocols 列全终端 9 单协议 + vmess/shadowsocks（11 个）"
 
 run_kctl 0 "schema hysteria2 可用" server node schema --proto hysteria2 --json
-jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "self_sign"]' \
-      "hysteria2: port + self_sign（有证书，但没有 fp/dest）"
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "self_sign", "up", "down", "domain", "obfs", "obfs_password", "ports", "hop_interval", "masquerade", "fingerprint", "preset"]' \
+      "hysteria2: port/self_sign + 带宽/域名/obfs/跳跃/伪装/证书 pin + preset"
 run_kctl 0 "schema tuic 可用" server node schema --proto tuic --json
-jq_py 'd["data"]["listener_type"] == "tuic" and [f["name"] for f in d["data"]["fields"]] == ["port", "self_sign"]' \
-      "tuic: listener 类型映射正确（port + self_sign）"
+jq_py 'd["data"]["listener_type"] == "tuic" and [f["name"] for f in d["data"]["fields"]] == ["port", "self_sign", "preset"]' \
+      "tuic: listener 类型映射正确（port + self_sign + preset）"
 
 # 档位名也能解析（reality 的 listener type 是 vless）
 run_kctl 0 "schema reality（档位名）可用" server node schema --proto reality --json
-jq_py 'd["data"]["proto"] == "reality" and d["data"]["listener_type"] == "vless" and d["data"]["field_keys"] == ["port", "enc", "dest", "fp"]' \
-      "reality: listener 是 vless，字段表 = [port, enc, dest, fp]（有 dest、无 self_sign）"
+jq_py 'd["data"]["proto"] == "reality" and d["data"]["listener_type"] == "vless" and d["data"]["field_keys"] == ["port", "enc", "dest", "fp", "preset"]' \
+      "reality: listener 是 vless，字段表 = [port, enc, dest, fp, preset]（有 dest、无 self_sign）"
 
 # ---- gen / proto_alias：schema 必须自己讲清"协议名 → 实际档位" ----------
 # 背景：PCC 照 schema 画表单。用户看到 `vless`，实际建出来是 `vless-ws`（TLS+WS）
@@ -137,10 +137,92 @@ else
     bad "create 里没调 _m_node_proto_alias（映射可能被抄成了两份）"
 fi
 
-run_kctl 3 "schema anytls → UNSUPPORTED(3)" server node schema --proto anytls --json
-run_kctl 3 "schema snell → UNSUPPORTED(3)" server node schema --proto snell --json
-jq_py 'd["code"] == "UNSUPPORTED" and d["data"]["protocols"] == ["vless", "reality", "hysteria2", "tuic"]' \
+run_kctl 3 "schema shadowtls → UNSUPPORTED(3)" server node schema --proto shadowtls --json
+run_kctl 3 "schema naive → UNSUPPORTED(3)" server node schema --proto naive --json
+jq_py 'd["code"] == "UNSUPPORTED" and d["data"]["protocols"] == ["vless", "reality", "trojan", "hysteria2", "tuic", "anytls", "vmess", "shadowsocks", "snell", "mieru", "sudoku"]' \
       "未接通协议: UNSUPPORTED + 只列已接通的清单"
+
+# ---- 终端 9 单协议 + 2 批量协议全部接通（schema）----------------------
+for _np in anytls trojan vmess shadowsocks snell mieru sudoku; do
+    run_kctl 0 "schema $_np 可用（终端协议）" server node schema --proto "$_np" --json
+    jq_py 'd["data"]["fields"] and d["data"]["field_keys"] == [f["name"] for f in d["data"]["fields"]] and len(d["data"]["presets"]) >= 1' \
+          "$_np: fields/field_keys/presets 自洽"
+done
+
+run_kctl 0 "schema anytls（字段断言）" server node schema --proto anytls --json
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "fp", "self_sign", "preset"]' \
+      "anytls: port/fp/self_sign/preset"
+run_kctl 0 "schema trojan（字段断言）" server node schema --proto trojan --json
+jq_py '[f["name"] for f in d["data"]["fields"]] == ["port", "dest", "fp", "self_sign", "domain", "preset"]' \
+      "trojan: 字段并集含 reality(dest) / tls(self_sign) / CDN(domain)"
+jq_py 'any(p["id"] == "trojan-tls" for p in d["data"]["presets"]) and any(p["id"] == "cdn-t-ws" for p in d["data"]["presets"])' \
+      "trojan: presets 覆盖 TLS 与 CDN 档位"
+
+# presets：点一下 = 把 preset 字段换成该 gen；自带 params/字段表/开关
+run_kctl 0 "schema vless（presets 断言）" server node schema --proto vless --json
+jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "preset")["default"] == "vless-ws"' \
+      "vless: preset 默认 = vless-ws"
+jq_py 'any(p["id"] == "xhttp-cdn" and p["params"] == {"preset": "xhttp-cdn"} for p in d["data"]["presets"])' \
+      "vless: xhttp-cdn 预置带 params.preset"
+jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "self_sign").get("show_if", {}).get("preset") == ["vless-ws", "xhttp-tls", "xhttp-split"]' \
+      "vless: self_sign 只在 tls=1 的预置下显示（CDN 预置隐藏）"
+jq_py 'any(p["id"] == "cdn-v-grpc" and p["requires_env"] == "ALL_CDN_GRPC=1" for p in d["data"]["presets"])' \
+      "vless: cdn-v-grpc 预置如实标 requires_env"
+
+# hysteria2 带宽默认值现读（不手抄），且状态文件优先
+if [[ -f .hy2-bandwidth ]]; then read -r HYUP HYDOWN < .hy2-bandwidth; else
+    HYUP="$(sed -n 's/^M_HY2_UP_DEFAULT=\([0-9][0-9]*\).*/\1/p' src/lib/env.sh | awk 'NR==1')"
+    HYDOWN="$(sed -n 's/^M_HY2_DOWN_DEFAULT=\([0-9][0-9]*\).*/\1/p' src/lib/env.sh | awk 'NR==1')"
+fi
+[[ -n "$HYUP" && -n "$HYDOWN" ]] && ok "读到 hy2 带宽默认值（$HYUP/$HYDOWN）" || bad "读不到 hy2 带宽默认值"
+run_kctl 0 "schema hysteria2（带宽默认断言）" server node schema --proto hysteria2 --json
+jq_py "next(f for f in d['data']['fields'] if f['name'] == 'up')['default'] == $HYUP" \
+      "hy2: up.default == src/lib/env.sh（或状态文件）的当前值"
+jq_py "next(f for f in d['data']['fields'] if f['name'] == 'down')['default'] == $HYDOWN" \
+      "hy2: down.default == src/lib/env.sh（或状态文件）的当前值"
+HYMASQ="$(awk '/^g_hysteria2\(\) \{/,/^\}/' src/conf/all.sh | sed -n 's/^[[:space:]]*masquerade:[[:space:]]*//p' | awk 'NR==1')"
+[[ -n "$HYMASQ" ]] && ok "读到 all.sh 的 hy2 masquerade 默认值" || bad "读不到 hy2 masquerade 默认值"
+jq_py "next(f for f in d['data']['fields'] if f['name'] == 'masquerade')['default'] == '$HYMASQ'" \
+      "hy2: masquerade.default == all.sh g_hysteria2（现读）"
+jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "obfs")["values"] == ["salamander", "gecko"]' \
+      "hy2: obfs 是枚举 salamander/gecko"
+jq_py 'next(f for f in d["data"]["fields"] if f["name"] == "obfs_password").get("required_if") == {"obfs": ["salamander", "gecko"]}' \
+      "hy2: obfs_password 在 obfs 开时必须给（required_if）"
+
+# ---- preset / 新字段的 create 参数面 ------------------------------------
+run_kctl 3 "preset=xhttp-cdn（vless）→ 参数层放行" \
+    server node create --proto vless --params '{"preset":"xhttp-cdn"}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "preset 选档后停在未安装（参数层放行）"
+run_kctl 2 "preset 跨协议 → 拒" server node create --proto vless --params '{"preset":"hysteria2"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "preset"' \
+      "preset: 不许借 preset 跨协议"
+run_kctl 2 "preset 不存在 → 拒" server node create --proto vless --params '{"preset":"nope"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "preset"' "preset: 未知档位被拒"
+
+run_kctl 3 "hy2 全套字段 → 参数层放行" server node create --proto hysteria2 \
+    --params '{"obfs":"salamander","obfs_password":"pw","up":70,"down":180,"ports":"30000-31000","hop_interval":"15-30","domain":"example.com","masquerade":"https://example.org"}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "hy2: obfs/带宽/跳跃/域名/伪装全部通过校验"
+run_kctl 2 "hy2 obfs 缺密码 → 拒" server node create --proto hysteria2 --params '{"obfs":"salamander"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "obfs_password"' \
+      "hy2: 有 obfs 无 obfs_password 被拒（内核会硬报）"
+run_kctl 2 "hy2 只有密码没 obfs → 拒" server node create --proto hysteria2 --params '{"obfs_password":"pw"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT"' "hy2: 只有密码会被内核静默忽略 → 直接拒"
+run_kctl 2 "hy2 hop 缺 ports → 拒" server node create --proto hysteria2 --params '{"hop_interval":"15-30"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "ports"' \
+      "hy2: hop_interval 需要 ports"
+run_kctl 2 "hy2 obfs 非法值 → 拒" server node create --proto hysteria2 --params '{"obfs":"none","obfs_password":"pw"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "obfs"' "hy2: 未知 obfs type 被拒"
+run_kctl 2 "hy2 ports 段非法 → 拒" server node create --proto hysteria2 --params '{"ports":"80-90"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "ports"' "hy2: 特权端口段被拒"
+run_kctl 2 "hy2 hop 逗号区间 → 拒" server node create --proto hysteria2 --params '{"ports":"30000-31000","hop_interval":"15,30"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "hop_interval"' \
+      "hy2: hop-interval 只认单区间（写 15,30 内核报 invalid range）"
+run_kctl 2 "hy2 fingerprint 非 hex → 拒" server node create --proto hysteria2 --params '{"fingerprint":"zzzz"}' --json
+jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "fingerprint"' \
+      "hy2: fingerprint 必须是 64 位 hex"
+run_kctl 3 "hy2 fingerprint（合法 64 hex）→ 参数层放行" server node create --proto hysteria2 \
+    --params '{"fingerprint":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' --json
+jq_py 'd["code"] == "UNSUPPORTED"' "hy2: 合法 cert pin 被放行"
 
 run_kctl 2 "schema 缺 --proto → INVALID_ARGUMENT(2)" server node schema --json
 jq_py 'd["code"] == "INVALID_ARGUMENT" and d["data"]["field"] == "proto"' \
@@ -208,6 +290,7 @@ LIB="$TMP/inject.sh"
     echo 'set -uo pipefail'
     awk '/^m_apply_listen_range\(\) \{/,/^\}$/' "$ALLSH"
     awk '/^m_apply_vless_enc\(\) \{/,/^\}$/' "$ALLSH"
+    awk '/^m_apply_hy2_overrides\(\) \{/,/^\}$/' "$ALLSH"
 } > "$LIB"
 if grep -q 'm_apply_listen_range' "$LIB" && grep -q 'm_apply_vless_enc' "$LIB"; then
     ok "两个注入函数都从 all.sh 里抠出来了"
@@ -334,6 +417,109 @@ else
     bad "值转义后 YAML 不合法"
 fi
 
+# ---- hysteria2 带宽：状态文件优先；ALL_HY2_UP/DOWN 只影响本次（终端不受影响）----
+HYROOT="$TMP/hyroot"; mkdir -p "$HYROOT"; printf '55 155\n' > "$HYROOT/.hy2-bandwidth"
+HYOUT="$(SRV_ROOT="$HYROOT" bash -c 'source "$1"; m_hy2_bw_get' _ "$REPO/src/lib/env.sh")"
+[[ "$HYOUT" == "55 155" ]] && ok "hy2 带宽：不设注入点时读状态文件（终端原路径不变）" \
+    || bad "hy2 带宽状态文件被改坏" "实际: $HYOUT"
+HYOUT2="$(SRV_ROOT="$HYROOT" ALL_HY2_UP=70 ALL_HY2_DOWN=180 bash -c 'source "$1"; m_hy2_bw_get' _ "$REPO/src/lib/env.sh")"
+[[ "$HYOUT2" == "70 180" ]] && ok "hy2 带宽：ALL_HY2_UP/DOWN 覆盖状态文件（仅本次）" \
+    || bad "hy2 带宽注入点无效" "实际: $HYOUT2"
+[[ "$(cat "$HYROOT/.hy2-bandwidth")" == "55 155" ]] && ok "hy2 带宽注入不写回状态文件" \
+    || bad "hy2 带宽注入污染了状态文件"
+
+# ---- hysteria2 参数注入（obfs / 端口跳跃 / masquerade / sni）----
+HSRV="$TMP/hy2srv.yaml"; HCLI="$TMP/hy2cli.yaml"
+cat > "$HSRV" <<'EOF'
+listeners:
+  - name: hy2-01
+    type: hysteria2
+    listen: "0.0.0.0"
+    port: 20500
+    users:
+      user1: test
+    certificate: /tmp/x.pem
+    private-key: /tmp/x.key
+    masquerade: https://www.bing.com
+EOF
+cat > "$HCLI" <<'EOF'
+proxies:
+  - name: hy2-01
+    type: hysteria2
+    server: 198.51.100.10
+    port: 20500
+    password: test
+    sni: example.com
+    up: "60"
+    down: "200"
+    skip-cert-verify: true
+EOF
+if env ALL_HY2_OBFS=salamander ALL_HY2_OBFS_PASSWORD='p@ss w0rd' \
+       ALL_HY2_PORTS='30000-31000,32000' ALL_HY2_HOP_INTERVAL='15-30' \
+       ALL_HY2_MASQUERADE='https://example.org' ALL_HY2_SNI='hy2.example.net' \
+       bash -c 'source "$1"; m_apply_hy2_overrides "$2" "$3"' _ "$LIB" "$HSRV" "$HCLI"; then
+    ok "hy2 注入函数返回 0"
+else
+    bad "hy2 注入函数返回非 0"
+fi
+if grep -qx '    obfs: "salamander"' "$HSRV" && grep -qx '    obfs-password: "p@ss w0rd"' "$HSRV" \
+   && grep -qx '    masquerade: "https://example.org"' "$HSRV"; then
+    ok "服务端写入 obfs / obfs-password / masquerade（两侧一致）"
+else
+    bad "服务端 hy2 字段没写对" "$(cat "$HSRV")"
+fi
+if grep -qx '    obfs: "salamander"' "$HCLI" && grep -qx '    obfs-password: "p@ss w0rd"' "$HCLI" \
+   && grep -qx '    ports: "30000-31000,32000"' "$HCLI" \
+   && grep -qx '    hop-interval: "15-30"' "$HCLI" \
+   && grep -qx '    sni: "hy2.example.net"' "$HCLI" \
+   && grep -qx '    up: "60"' "$HCLI" && grep -qx '    down: "200"' "$HCLI"; then
+    ok "客户端写入 obfs / ports / hop-interval / sni，up/down 原样保留"
+else
+    bad "客户端 hy2 字段没写对" "$(cat "$HCLI")"
+fi
+if python3 - "$HSRV" "$HCLI" <<'PY'
+import sys, yaml
+s = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["listeners"][0]
+c = yaml.safe_load(open(sys.argv[2], encoding="utf-8"))["proxies"][0]
+ok = (s.get("masquerade") == "https://example.org"
+      and s.get("obfs") == "salamander"
+      and s.get("obfs-password") == "p@ss w0rd"
+      and c.get("ports") == "30000-31000,32000"
+      and c.get("hop-interval") == "15-30"
+      and c.get("sni") == "hy2.example.net"
+      and c.get("up") == "60" and c.get("down") == "200")
+sys.exit(0 if ok else 1)
+PY
+then
+    ok "hy2 注入后的两份 YAML 都能解析（引号/特殊字符安全）"
+else
+    bad "hy2 注入后的 YAML 解析/值不对"
+fi
+
+# fingerprint 注入：写 pin 并把 skip-cert-verify 改成 false
+cat > "$HCLI" <<'EOF'
+proxies:
+  - name: hy2-01
+    type: hysteria2
+    server: 198.51.100.10
+    port: 20500
+    password: test
+    sni: example.com
+    skip-cert-verify: true
+EOF
+if env ALL_HY2_FINGERPRINT=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+       bash -c 'source "$1"; m_apply_hy2_overrides "$2" "$3"' _ "$LIB" "$HSRV" "$HCLI"; then
+    ok "fingerprint 注入返回 0"
+else
+    bad "fingerprint 注入返回非 0"
+fi
+if grep -qx '    fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"' "$HCLI" \
+   && grep -qx '    skip-cert-verify: false' "$HCLI"; then
+    ok "fingerprint 写入且 skip-cert-verify 改为 false"
+else
+    bad "fingerprint/skip-cert-verify 注入不对" "$(cat "$HCLI")"
+fi
+
 printf '\n\033[36m── C. 新字段 × 生成器交叉核对（dest / fp / self_sign）──\033[0m\n'
 
 # 判据全部**现算**：all.sh 的 gen 表（reality/tls 两列）+ 生成器函数体 +
@@ -386,8 +572,17 @@ for gid, g in sorted(gens.items()):
         bad.append("%s: schema 输出不是 JSON" % gid)
         continue
     if not d.get("ok"):
-        continue                       # 未接通协议（fam 不在四个里）跳过
-    keys = (d.get("data") or {}).get("field_keys") or []
+        bad.append("%s: schema 未接通（本轮应覆盖全部 gen）" % gid)
+        continue
+    # 字段适用性按**该 gen 自己的 preset** 取：schema 对 gen-id 也返回协议族
+    # 字段并集（带 show_if），并集里包含其它档位的字段，不能拿来判"这个字段
+    # 在生成器里有没有落点"。presets[].field_keys 才是这个 gen 的适用字段。
+    presets = (d.get("data") or {}).get("presets") or []
+    one = next((x for x in presets if x.get("id") == gid), None)
+    if one is None:
+        bad.append("%s: schema presets 里找不到本档位" % gid)
+        continue
+    keys = one.get("field_keys") or []
     body = funcs.get(g["fn"], "")
     checked += 1
     if not body:
@@ -518,13 +713,16 @@ run_kctl 0 "schema vless（require 断言）" server node schema --proto vless -
 jq_py "d['data']['require'] == {'reality': False, 'tls': 1}" \
       "vless: require = {reality: false, tls: 1}（有证书 → 有 self_sign）"
 run_kctl 0 "schema xhttp-cdn（tls=2）" server node schema --proto xhttp-cdn --json
-jq_py "d['data']['require']['tls'] == 2 and 'self_sign' not in d['data']['field_keys']" \
-      "xhttp-cdn: tls=2（CDN 只认真证书）→ 不导出 self_sign"
+jq_py "d['data']['require']['tls'] == 2 and next(p for p in d['data']['presets'] if p['id'] == 'xhttp-cdn')['field_keys'].count('self_sign') == 0 and next(f for f in d['data']['fields'] if f['name'] == 'self_sign')['show_if']['preset'].count('xhttp-cdn') == 0" \
+      "xhttp-cdn: tls=2（CDN 只认真证书）→ 本档位不适用 self_sign（show_if 隐藏）"
 
 # 未导出字段必须**如实列进 excluded**（不是悄悄没有）
 run_kctl 0 "schema reality（excluded 断言）" server node schema --proto reality --json
-jq_py "[e['name'] for e in d['data']['excluded']] == ['tls', 'cert', 'key', 'up', 'hop']" \
-      "excluded 里如实列了 tls / cert / key（附理由），顺序固定"
+jq_py "all(n in [e['name'] for e in d['data']['excluded']] for n in ('tls','cert','key'))" \
+      "excluded 里如实列了 tls / cert / key（附理由）"
+run_kctl 0 "schema hysteria2（excluded 断言）" server node schema --proto hysteria2 --json
+jq_py "'up' not in [e['name'] for e in d['data']['excluded']] and 'obfs' not in [e['name'] for e in d['data']['excluded']] and 'ports' not in [e['name'] for e in d['data']['excluded']]" \
+      "hy2: up/down/obfs/ports 已是真字段，不再列为 excluded"
 jq_py "any(e['name'] == 'tls' and '--no-tls' in e['reason'] for e in d['data']['excluded'])" \
       "excluded.tls 的理由点名 --no-tls（讲清为什么不是 listener 的 tls: false）"
 jq_py "any(e['name'] == 'cert' and 'find_cert' in e['reason'] for e in d['data']['excluded'])" \
@@ -547,7 +745,7 @@ kctl, cap_path = sys.argv[1:3]
 cap = json.load(open(cap_path, encoding="utf-8"))["data"]["commands"]
 proto = cap["server.node.create.params"].get("protocols") or []
 bad = []
-if proto != ["vless", "reality", "hysteria2", "tuic"]:
+if proto != ["vless", "reality", "trojan", "hysteria2", "tuic", "anytls", "vmess", "shadowsocks", "snell", "mieru", "sudoku"]:
     bad.append("create.params.protocols=%r" % (proto,))
 if (cap["server.node.schema"].get("protocols") or []) != proto:
     bad.append("schema.protocols 与 create.params.protocols 不一致")

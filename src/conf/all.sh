@@ -797,6 +797,100 @@ with open(frag, "w", encoding="utf-8") as fh:
 PY
 }
 
+# hysteria2 的 kctl 注入点（默认全关）：obfs / obfs-password（两侧）、
+# ports / hop-interval（仅客户端）、masquerade（仅服务端）、sni（仅客户端）。
+# 与 enc/listen-range 同一模式：生成器写完之后按文件改，不改各生成器分支。
+# 每条都成对或按内核硬约束拒绝，写不进去就返回非 0（gen 会删产物并判失败）。
+m_apply_hy2_overrides() {
+    local srv="$1" cli="$2"
+    local any="${ALL_HY2_OBFS:-}${ALL_HY2_OBFS_PASSWORD:-}${ALL_HY2_PORTS:-}${ALL_HY2_HOP_INTERVAL:-}${ALL_HY2_MASQUERADE:-}${ALL_HY2_SNI:-}${ALL_HY2_FINGERPRINT:-}"
+    [[ -n "$any" ]] || return 0
+    [[ -f "$srv" && -f "$cli" ]] || { printf 'hy2 注入找不到产物 %s / %s\n' "$srv" "$cli" >&2; return 1; }
+    python3 - "$srv" "$cli" <<'PY'
+import json, os, re, sys
+srv, cli = sys.argv[1:3]
+
+
+def q(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def apply(path, values):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines(True)
+    except OSError as e:
+        sys.stderr.write("读不到 %s: %s\n" % (path, e))
+        raise SystemExit(1)
+
+    def find_type():
+        for i, ln in enumerate(lines):
+            m = re.match(r'^(\s*)type:\s*hysteria2\s*$', ln.rstrip("\n"))
+            if m:
+                return i, m.group(1)
+        return None, None
+
+    pending = []
+    for key, val in values.items():
+        pat = re.compile(r'^(\s*)' + re.escape(key) + r':\s*.*$')
+        hit = -1
+        for i, ln in enumerate(lines):
+            m = pat.match(ln.rstrip("\n"))
+            if m:
+                hit = i
+                break
+        if hit >= 0:
+            indent = pat.match(lines[hit].rstrip("\n")).group(1)
+            lines[hit] = "%s%s: %s\n" % (indent, key, q(val))
+        else:
+            pending.append((key, val))
+    if pending:
+        tidx, indent = find_type()
+        if tidx is None:
+            sys.stderr.write("%s 里没有 type: hysteria2，无法写入 %s\n"
+                             % (path, ", ".join(k for k, _ in pending)))
+            raise SystemExit(1)
+        for off, (key, val) in enumerate(pending, start=1):
+            lines.insert(tidx + off, "%s%s: %s\n" % (indent, key, q(val)))
+    # 每个键必须恰好出现一次（重复键会被内核/YAML 解析器吞掉其中一个）
+    for key in values:
+        pat = re.compile(r'^\s*' + re.escape(key) + r':')
+        n = sum(1 for ln in lines if pat.match(ln.rstrip("\n")))
+        if n != 1:
+            sys.stderr.write("%s 里 %s 出现 %d 次（期望 1）\n" % (path, key, n))
+            raise SystemExit(1)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+
+
+common = {}
+if os.environ.get("ALL_HY2_OBFS"):
+    common["obfs"] = os.environ["ALL_HY2_OBFS"]
+    common["obfs-password"] = os.environ.get("ALL_HY2_OBFS_PASSWORD", "")
+
+srv_vals = dict(common)
+if os.environ.get("ALL_HY2_MASQUERADE"):
+    srv_vals["masquerade"] = os.environ["ALL_HY2_MASQUERADE"]
+cli_vals = dict(common)
+for env, key in (("ALL_HY2_PORTS", "ports"),
+                 ("ALL_HY2_HOP_INTERVAL", "hop-interval"),
+                 ("ALL_HY2_SNI", "sni"),
+                 ("ALL_HY2_FINGERPRINT", "fingerprint")):
+    if os.environ.get(env):
+        cli_vals[key] = os.environ[env]
+if os.environ.get("ALL_HY2_FINGERPRINT"):
+    # 有 pin 就必须不跳过证书校验，否则 fingerprint 形同虚设。
+    cli_vals["skip-cert-verify"] = False
+
+if srv_vals:
+    apply(srv, srv_vals)
+if cli_vals:
+    apply(cli, cli_vals)
+PY
+}
+
 gen() {
     local proto="$1" label="$2" need_reality="$3" need_tls="$4" mproto="${5:-$1}"
     shift 4
@@ -923,6 +1017,16 @@ gen() {
                 rm -f "$in_file" "$out_file"
                 record "$label" "$port" "失败" \
                     "客户端 encryption 未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
+                rm -f "$logf"
+                return
+            }
+        fi
+        # hysteria2 参数注入（obfs / 端口跳跃 / masquerade / sni；默认全关）
+        if [[ -n "${ALL_HY2_OBFS:-}${ALL_HY2_OBFS_PASSWORD:-}${ALL_HY2_PORTS:-}${ALL_HY2_HOP_INTERVAL:-}${ALL_HY2_MASQUERADE:-}${ALL_HY2_SNI:-}${ALL_HY2_FINGERPRINT:-}" ]]; then
+            injerr="$(m_apply_hy2_overrides "$in_file" "$out_file" 2>&1)" || {
+                rm -f "$in_file" "$out_file"
+                record "$label" "$port" "失败" \
+                    "hysteria2 参数未写入: $(printf '%s' "$injerr" | tail -1 | cut -c1-90)"
                 rm -f "$logf"
                 return
             }

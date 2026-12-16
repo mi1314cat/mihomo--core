@@ -804,6 +804,12 @@ m_hy2_bw_get() {
     if [[ -f "$(m_hy2_bw_state_file)" ]]; then
         read -r up down < "$(m_hy2_bw_state_file)" 2>/dev/null || true
     fi
+    # kctl 的非交互注入点（默认不设 → 行为与原来逐字一致）:
+    #   ALL_HY2_UP / ALL_HY2_DOWN 只影响**本次运行**，不写状态文件。
+    #   设之前 kctl 已按 M_HY2_*_RANGE 校验过；这里仍兜底判数字，
+    #   绝不把非法值写进客户端（内核只认裸数字，写错会静默变 0）。
+    [[ -n "${ALL_HY2_UP:-}" && "${ALL_HY2_UP}" =~ ^[0-9]+$ ]] && up="$ALL_HY2_UP"
+    [[ -n "${ALL_HY2_DOWN:-}" && "${ALL_HY2_DOWN}" =~ ^[0-9]+$ ]] && down="$ALL_HY2_DOWN"
     [[ "$up" =~ ^[0-9]+$ ]] || up="$M_HY2_UP_DEFAULT"
     [[ "$down" =~ ^[0-9]+$ ]] || down="$M_HY2_DOWN_DEFAULT"
     printf '%s %s' "$up" "$down"
