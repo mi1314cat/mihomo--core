@@ -34,6 +34,79 @@ FW_CLOSED_LIST=""                   # .fw-closed-ports, 本面板主动关过的
 # 443/80 可能是 Web 服务, 22/2222 类可能是 SSH, 数据库端口误关等于事故。
 FW_NEVER_TOUCH="22 2222 8022 80 443 8443 3306 5432 6379 27017"
 
+# ---------- catSafety 联动 ----------
+#
+# 检测到 catSafety 时, 端口放行/关闭委托给 catSafety (owner=mihomo),
+# 由 catSafety 统一负责后端(nft/ufw/iptables)、IPv4/IPv6、账本与审计。
+# 未检测到时走原有内置 iptables 兼容逻辑, 并给一次不阻断的小提示。
+_FW_CSAFETY_HINTED=""
+
+_fw_catsafety_present() {
+    command -v catSafety >/dev/null 2>&1 || [ -f /opt/catSafety/api.sh ]
+}
+
+_fw_catsafety_hint_once() {
+    [ -n "$_FW_CSAFETY_HINTED" ] && return 0
+    _FW_CSAFETY_HINTED=1
+    if declare -F ui_hint >/dev/null 2>&1; then
+        ui_hint "未检测到 catSafety，使用内置防火墙兼容逻辑（建议安装 catSafety 统一管理端口）"
+    else
+        echo "  [提示] 未检测到 catSafety，使用内置防火墙兼容逻辑（建议安装 catSafety 统一管理端口）" >&2
+    fi
+}
+
+# 静态检查可见的兜底声明：真实实现由 /opt/catSafety/api.sh 提供（source 后覆盖）。
+# 若 api.sh 未提供这两个函数，兜底必须失败而非假成功，避免误报放行/关闭。
+catsafety_open()  { echo "[fw] catsafety_open 未加载（catSafety api.sh 未提供该函数）" >&2; return 127; }
+catsafety_close() { echo "[fw] catsafety_close 未加载（catSafety api.sh 未提供该函数）" >&2; return 127; }
+
+_fw_catsafety_run() {
+    if command -v catSafety >/dev/null 2>&1; then
+        command catSafety "$@"
+        return $?
+    fi
+    if [ -f /opt/catSafety/api.sh ]; then
+        # api.sh 是 source 型函数库（无 CLI 分发）；直接执行会假成功（exit 0 无操作）。
+        # shellcheck disable=SC1091
+        . /opt/catSafety/api.sh >/dev/null 2>&1 || return 1
+        local _sub="${1:-}" _action="${2:-}"
+        if [ "$_sub" = "port" ] && [ "$#" -ge 2 ]; then
+            shift 2
+            case "$_action" in
+                open)  catsafety_open "$@"; return $? ;;
+                close) catsafety_close "$@"; return $? ;;
+            esac
+        fi
+        echo "[fw] catSafety api.sh 无 CLI 分发，无法执行: $*" >&2
+        return 1
+    fi
+    return 127
+}
+
+# _fw_catsafety_port <open|close> <port>
+# 通过 catSafety 管理端口 (owner=mihomo, tcp+udp, IPv4+IPv6)。
+# 成功返回 0; 失败返回非 0 (调用方负责给出清晰警告)。
+_fw_catsafety_port() {
+    local action="$1" port="$2" proto rc out out2
+    [ "$action" = "open" ] || [ "$action" = "close" ] || return 2
+    [[ "$port" =~ ^[0-9]+$ ]] || return 2
+    for proto in tcp udp; do
+        out=$(_fw_catsafety_run port "$action" mihomo "${port}/${proto}" --family both 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # 兼容不支持 --family 的版本/接口
+            out2=$(_fw_catsafety_run port "$action" mihomo "${port}/${proto}" 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                [ -n "$out" ] && printf '%s\n' "$out" >&2
+                [ -n "$out2" ] && printf '%s\n' "$out2" >&2
+                return "$rc"
+            fi
+        fi
+    done
+    return 0
+}
+
 # ---------- 后端探测 ----------
 
 # 依次判定 nft / ufw / firewalld / iptables。
@@ -154,12 +227,31 @@ fw_mark_closed() {
 
 # open_port <端口> —— 建节点时调
 #
-# 登记表 + 标记规则, 两个都要成功才算成功。
+# 登记表 + 规则两件事都要成功才算成功。
 # 登记表写不进去 (只读目录/磁盘满) 就直接失败, 不能留一条"放行了但
 # 关闭时认不出归属"的规则 —— 那种规则日后只能靠人工清理。
+#
+# catSafety 已安装时: 委托 catSafety (owner=mihomo) 统一管理, 不区分后端。
+# catSafety 未安装时: 走原有内置 iptables 兼容逻辑 + 一次性不阻断提示。
 fw_open_port() {
     local port="$1"
     [[ "$port" =~ ^[0-9]+$ ]] || { print_warn "非法端口 $port, 跳过防火墙"; return 1; }
+
+    if _fw_catsafety_present; then
+        local _fw_was_reg=0
+        fw_is_registered "$port" && _fw_was_reg=1
+        fw_register "$port" || { print_error "端口登记表写入失败 ($port), 未改动防火墙"; return 1; }
+        if _fw_catsafety_port open "$port"; then
+            print_ok "防火墙已放行 $port (tcp+udp, catSafety owner=mihomo)"
+            return 0
+        fi
+        # 仅回滚本次新登记，避免破坏既有登记状态
+        [ "$_fw_was_reg" = "0" ] && fw_unregister "$port"
+        print_warn "catSafety 放行端口 $port 失败，请检查 catSafety 状态/权限后重试（未确认放行）"
+        return 1
+    fi
+
+    _fw_catsafety_hint_once
     command -v iptables >/dev/null 2>&1 || { ui_hint "本机无 iptables, 跳过防火墙"; return 0; }
 
     fw_register "$port" || { print_error "端口登记表写入失败 ($port), 未改动防火墙"; return 1; }
@@ -193,9 +285,9 @@ fw_open_port() {
 #   2. 是 sshd 的吗?    是 = 跳过 (防失联)
 #   3. 是系统常用端口吗? 是 = 跳过
 #
-# 过闸之后删该端口的**全部** INPUT 规则, 不只带标记的 ——
-# 用户那套脚本会把注释扫掉, 留下的副本不带标记认不出归属, 只删带标记的
-# 等于没关。
+# catSafety 已安装时: 委托 catSafety (owner=mihomo) 关闭。
+# catSafety 未安装时: 走原有内置 iptables 兼容逻辑 (删该端口全部 INPUT 规则),
+# 并给一次不阻断的小提示。
 fw_close_port() {
     local port="$1" tag="${2:-}" acted=0 proto
     [[ "$port" =~ ^[0-9]+$ ]] || return 0
@@ -214,7 +306,17 @@ fw_close_port() {
         return 0
     fi
 
-    _fw_delete_rules "$port" && acted=1
+    if _fw_catsafety_present; then
+        if _fw_catsafety_port close "$port"; then
+            acted=1
+        else
+            print_warn "catSafety 关闭端口 $port 失败，请检查 catSafety 状态/权限后重试（登记表未变更）"
+            return 1
+        fi
+    else
+        _fw_catsafety_hint_once
+        _fw_delete_rules "$port" && acted=1
+    fi
 
     fw_unregister "$port"
     fw_mark_closed "$port"
@@ -272,6 +374,10 @@ fw_force_close() {
 # 判定: 带本面板标记, 且 ①端口不在登记表 ②端口没有程序在监听。
 # 两条同时满足才动手 —— 只满足一条可能是正常状态 (比如节点配置还在但服务没起)。
 fw_purge_orphans() {
+    if _fw_catsafety_present; then
+        print_info "已启用 catSafety：孤儿规则请由 catSafety 对账/回收（catSafety autosync/check），本面板不直接改 iptables"
+        return 0
+    fi
     command -v iptables >/dev/null 2>&1 || { print_info "本机无 iptables, 跳过"; return 0; }
     fw_comment_ok || { print_warn "本机 iptables 无 -m comment, 无法可靠识别归属, 不做清理"; return 1; }
 

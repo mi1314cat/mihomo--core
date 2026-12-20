@@ -685,6 +685,16 @@ print(json.dumps({
     "server.config.validate": {"supported": v_ok, "since": 1 if v_ok else None,
                                "reason": v_reason,
                                "note": "mihomo -t -d conf；坏配置返回 INVALID_CONFIG 与 output_tail"},
+    "server.firewall.status": {"supported": True, "since": 1, "read_only": True,
+                               "probes": ["catSafety","ufw","nft","iptables","firewalld"],
+                               "fields": ["backend","writable","reason","notes"],
+                               "note": "只读探测：不写防火墙规则；apply 未实现"},
+    "server.firewall.plan": {"supported": True, "since": 1, "read_only": True,
+                             "probes": ["catSafety","ufw","nft","iptables","firewalld"],
+                             "fields": ["op","port","proto","backend","writable","reason","planned_actions","risks","notes"],
+                             "note": "只读计划：计算 backend/将执行动作/风险，不写规则；apply 未实现"},
+    "server.firewall.apply": {"supported": False, "since": None,
+                              "reason": "未实现（只读 plan/status 已提供；不写规则）"},
     "service.control":    {"supported": True, "since": 1},
     "share.list":         {"supported": False, "reason": "未实现"},
   },
@@ -3752,6 +3762,370 @@ PY
   _json_fail INVALID_CONFIG "配置校验失败（mihomo -t 退出码 $rc）：见 data.output_tail" "$data" 1
 }
 
+# ------------------------------------------------------------------ server firewall status
+# 只读探测：不写防火墙规则，不修改系统状态。
+# 探测 catSafety / ufw / nft / iptables / firewalld。
+cmd_server_firewall_status() {
+  local name=""
+  while (( $# )); do
+    case "$1" in
+      --name) _need_value --name "$#" "${2:-}"; name="$2"; shift ;;
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（server firewall status 支持 --name <N>）" "null" 2 ;;
+    esac
+    shift
+  done
+  ROLE=server
+  emit "$(python3 - "$name" <<'PY'
+import json, os, shutil, subprocess, sys
+
+name = sys.argv[1]
+
+def has(cmd):
+    return shutil.which(cmd) is not None
+
+def run(args, timeout=5):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as e:
+        return 127, str(e)
+
+notes = []
+cat_present = has("catSafety") or os.path.isfile("/opt/catSafety/api.sh")
+ufw_present = has("ufw")
+nft_present = has("nft")
+iptables_present = has("iptables")
+firewalld_present = has("firewall-cmd")
+
+# active backend detection (read-only; same order as fw_detect_backend)
+backend = "none"
+if nft_present:
+    rc, _ = run(["nft", "list", "table", "inet", "filter"])
+    if rc == 0:
+        backend = "nft"
+if backend == "none" and ufw_present:
+    rc, out = run(["ufw", "status"])
+    if rc == 0 and "Status: active" in out:
+        backend = "ufw"
+if backend == "none" and firewalld_present:
+    rc, out = run(["firewall-cmd", "--state"])
+    if rc == 0 and "running" in out:
+        backend = "firewalld"
+if backend == "none" and iptables_present:
+    backend = "iptables"
+
+writable = False
+reason = ""
+if cat_present:
+    effective = "catSafety"
+    if os.geteuid() == 0:
+        if has("catSafety"):
+            writable = True
+            reason = "catSafety detected; root can invoke catSafety"
+        elif os.path.isfile("/opt/catSafety/api.sh"):
+            writable = True
+            reason = "catSafety api.sh detected; root present (source-mode API)"
+        else:
+            writable = False
+            reason = "catSafety detected but no callable entrypoint"
+    else:
+        writable = False
+        reason = "catSafety detected but not running as root"
+    notes.append("catSafety present: preferred firewall manager (owner=mihomo)")
+    if backend != "none":
+        notes.append("underlying backend detected: " + backend)
+    else:
+        notes.append("no underlying nft/ufw/firewalld/iptables backend detected")
+    backend = effective
+else:
+    notes.append("catSafety not detected; using built-in backend detection")
+    if backend == "none":
+        writable = False
+        reason = "no supported firewall backend detected"
+    else:
+        if os.geteuid() == 0:
+            writable = True
+            reason = "backend detected and running as root"
+        else:
+            writable = False
+            reason = "backend detected but not running as root"
+        if backend == "nft":
+            notes.append("nft inet filter table present")
+        elif backend == "ufw":
+            notes.append("ufw is active")
+        elif backend == "firewalld":
+            notes.append("firewalld is running")
+        elif backend == "iptables":
+            notes.append("iptables command present (rule writability not fully verified by read-only probe)")
+
+data = {
+    "backend": backend,
+    "writable": writable,
+    "reason": reason,
+    "notes": notes,
+    "detected": {
+        "catSafety": cat_present,
+        "ufw": ufw_present,
+        "nft": nft_present,
+        "iptables": iptables_present,
+        "firewalld": firewalld_present,
+    },
+}
+if name:
+    data["name"] = name
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "ok"
+}
+
+# ------------------------------------------------------------------ server firewall plan
+# 只读计划：不写防火墙规则，不修改系统状态，不调用 catSafety/iptables/nft/ufw/firewalld 写操作。
+# 复用 status 同款后端探测语义（catSafety 优先；否则 nft/ufw/firewalld/iptables）。
+cmd_server_firewall_plan() {
+  local op="" port="" proto="both" name=""
+  while (( $# )); do
+    case "$1" in
+      --op)    _need_value --op "$#" "${2:-}"; op="$2"; shift ;;
+      --port)  _need_value --port "$#" "${2:-}"; port="$2"; shift ;;
+      --proto) _need_value --proto "$#" "${2:-}"; proto="$2"; shift ;;
+      --name)  _need_value --name "$#" "${2:-}"; name="$2"; shift ;;
+      "") ;;
+      *) _json_fail INVALID_ARGUMENT "未知参数: $1（server firewall plan 支持 --op allow|deny --port P [--proto tcp|udp|both] [--name N]）" "null" 2 ;;
+    esac
+    shift
+  done
+  [[ -n "$op" ]] || _json_fail INVALID_ARGUMENT "缺少 --op（allow|deny）" "null" 2
+  [[ "$op" == "allow" || "$op" == "deny" ]] || _json_fail INVALID_ARGUMENT "--op 仅支持 allow|deny: $op" "null" 2
+  [[ -n "$port" ]] || _json_fail INVALID_ARGUMENT "缺少 --port" "null" 2
+  [[ "$port" =~ ^[0-9]+$ ]] || _json_fail INVALID_ARGUMENT "--port 必须是数字: $port" "null" 2
+  if (( port < 1 || port > 65535 )); then
+    _json_fail INVALID_ARGUMENT "--port 超出范围 1-65535: $port" "null" 2
+  fi
+  case "$proto" in
+    tcp|udp|both) ;;
+    *) _json_fail INVALID_ARGUMENT "--proto 仅支持 tcp|udp|both: $proto" "null" 2 ;;
+  esac
+  ROLE=server
+  emit "$(python3 - "$op" "$port" "$proto" "$name" <<'PY'
+import json, os, shutil, subprocess, sys, re
+
+op, port_s, proto, name = sys.argv[1:5]
+port = int(port_s)
+
+def has(cmd):
+    return shutil.which(cmd) is not None
+
+def run(args, timeout=5):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as e:
+        return 127, str(e)
+
+notes = []
+risks = []
+planned = []
+
+cat_present = has("catSafety") or os.path.isfile("/opt/catSafety/api.sh")
+ufw_present = has("ufw")
+nft_present = has("nft")
+iptables_present = has("iptables")
+firewalld_present = has("firewall-cmd")
+
+# backend detection (read-only; same semantics as fw_detect_backend / status)
+backend = "none"
+if nft_present:
+    rc, _ = run(["nft", "list", "table", "inet", "filter"])
+    if rc == 0:
+        backend = "nft"
+if backend == "none" and ufw_present:
+    rc, out = run(["ufw", "status"])
+    if rc == 0 and "Status: active" in out:
+        backend = "ufw"
+if backend == "none" and firewalld_present:
+    rc, out = run(["firewall-cmd", "--state"])
+    if rc == 0 and "running" in out:
+        backend = "firewalld"
+if backend == "none" and iptables_present:
+    backend = "iptables"
+
+writable = False
+reason = ""
+if cat_present:
+    effective = "catSafety"
+    if os.geteuid() == 0:
+        if has("catSafety"):
+            writable = True
+            reason = "catSafety detected; root can invoke catSafety"
+        elif os.path.isfile("/opt/catSafety/api.sh"):
+            writable = True
+            reason = "catSafety api.sh detected; root present (source-mode API)"
+        else:
+            reason = "catSafety detected but no callable entrypoint"
+    else:
+        reason = "catSafety detected but not running as root"
+    notes.append("catSafety present: preferred firewall manager (owner=mihomo)")
+    if backend != "none":
+        notes.append("underlying backend detected: " + backend)
+    else:
+        notes.append("no underlying nft/ufw/firewalld/iptables backend detected")
+    backend = effective
+else:
+    notes.append("catSafety not detected; using built-in backend detection")
+    if backend == "none":
+        reason = "no supported firewall backend detected"
+    else:
+        if os.geteuid() == 0:
+            writable = True
+            reason = "backend detected and running as root"
+        else:
+            reason = "backend detected but not running as root"
+        if backend == "nft":
+            notes.append("nft inet filter table present")
+        elif backend == "ufw":
+            notes.append("ufw is active")
+        elif backend == "firewalld":
+            notes.append("firewalld is running")
+        elif backend == "iptables":
+            notes.append("iptables command present (rule writability not fully verified by read-only probe)")
+
+# risk checks (read-only)
+NEVER_TOUCH = {22, 2222, 8022, 80, 443, 8443, 3306, 5432, 6379, 27017}
+if port in NEVER_TOUCH:
+    risks.append("port %d is in fw.sh NEVER_TOUCH list; fw.sh would skip close/open-side safety gates may apply" % port)
+
+# ssh detection (read-only; mirrors fw.sh semantics)
+ssh_hit = False
+if has("ss"):
+    rc, out = run(["ss", "-Hltnp"])
+    for line in out.splitlines():
+        if re.search(r'[:.]%d\s' % port, line) and "sshd" in line:
+            ssh_hit = True
+            break
+if not ssh_hit and os.path.isfile("/etc/ssh/sshd_config"):
+    try:
+        for line in open("/etc/ssh/sshd_config", encoding="utf-8", errors="replace"):
+            if re.match(r'^\s*Port\s+%d(\s|$)' % port, line, re.I):
+                ssh_hit = True
+                break
+    except Exception:
+        pass
+if ssh_hit:
+    risks.append("port %d appears to be used by sshd; fw.sh would refuse to close it (anti-lockout)" % port)
+
+protos = ["tcp", "udp"] if proto == "both" else [proto]
+
+# fw.sh open/close currently operate on tcp+udp (catSafety loop / iptables loop),
+# so a single-proto request is a semantic mismatch with real fw.sh behavior.
+if proto != "both":
+    risks.append("requested proto=%s but fw.sh open/close currently apply tcp+udp; plan shows requested proto actions while noting this mismatch" % proto)
+
+deny_blocked_by_guard = False
+deny_guard_reasons = []
+if op == "deny":
+    if ssh_hit:
+        deny_blocked_by_guard = True
+        deny_guard_reasons.append("sshd safety guard")
+    if port in NEVER_TOUCH:
+        deny_blocked_by_guard = True
+        deny_guard_reasons.append("NEVER_TOUCH safety guard")
+    # fw.sh also skips unregistered ports; plan cannot verify registration (read-only, no port-list path in kctl context)
+    risks.append("deny: fw.sh only closes ports present in panel registration list; unregistered ports are skipped (no registration check performed by this read-only plan)")
+
+if cat_present:
+    # mirrors fw.sh _fw_catsafety_port: loops tcp/udp, owner=mihomo, --family both
+    if op == "deny" and deny_blocked_by_guard:
+        planned.append({
+            "action": "blocked_by_fw_guard",
+            "guards": deny_guard_reasons,
+            "note": "fw.sh would refuse to close this port before calling catSafety (plan only; no write)",
+        })
+    else:
+        for p in protos:
+            if op == "allow":
+                planned.append({
+                    "action": "catSafety.port.open",
+                    "argv": ["catSafety", "port", "open", "mihomo", "%d/%s" % (port, p), "--family", "both"],
+                    "note": "delegate to catSafety; fallback without --family if unsupported (fw.sh behavior)",
+                })
+            else:
+                planned.append({
+                    "action": "catSafety.port.close",
+                    "argv": ["catSafety", "port", "close", "mihomo", "%d/%s" % (port, p), "--family", "both"],
+                    "note": "delegate to catSafety; fallback without --family if unsupported (fw.sh behavior)",
+                })
+        if op == "allow":
+            planned.append({"action": "fw_register_port", "target": str(port), "note": "fw.sh would register port in panel port list before/around open (plan only; no write)"})
+        else:
+            planned.append({"action": "fw_unregister_port", "target": str(port), "note": "fw.sh would unregister/mark-closed after successful close (plan only; no write)"})
+    if op == "deny" and ssh_hit:
+        risks.append("deny would be blocked by sshd safety guard in fw.sh")
+    if op == "deny" and port in NEVER_TOUCH:
+        risks.append("deny would be blocked by NEVER_TOUCH safety guard in fw.sh")
+else:
+    # builtin path: fw.sh open/close uses iptables for actual writes
+    if backend == "none":
+        risks.append("no supported firewall backend detected; fw.sh would skip/fail to apply rules")
+    if backend in ("nft", "ufw", "firewalld"):
+        notes.append("detected backend is %s, but fw.sh builtin write path is iptables-based; plan shows iptables actions fw.sh would attempt" % backend)
+        risks.append("backend mismatch: detection reports %s but fw.sh non-catSafety path writes iptables rules" % backend)
+    if op == "allow":
+        planned.append({"action": "fw_register_port", "target": str(port), "note": "fw.sh would register port in panel port list before iptables write (plan only; no write)"})
+        for p in protos:
+            planned.append({
+                "action": "iptables.insert_accept",
+                "proto": p,
+                "port": port,
+                "note": "fw.sh checks existing rule (-C) then inserts (-I INPUT -p %s --dport %d ... -j ACCEPT) with MIHOMO-Panel comment when available" % (p, port),
+            })
+    else:
+        if deny_blocked_by_guard:
+            planned.append({
+                "action": "blocked_by_fw_guard",
+                "guards": deny_guard_reasons,
+                "note": "fw.sh would refuse to close this port before iptables changes (plan only; no write)",
+            })
+        else:
+            for p in protos:
+                planned.append({
+                    "action": "iptables.delete_matching_rules",
+                    "proto": p,
+                    "port": port,
+                    "note": "fw.sh deletes all matching INPUT rules for this proto/port (-S/-D loop), not only commented ones",
+                })
+            planned.append({"action": "fw_unregister_port", "target": str(port), "note": "fw.sh would unregister/mark-closed after close attempt (plan only; no write)"})
+        if ssh_hit:
+            risks.append("deny would be blocked by sshd safety guard in fw.sh")
+        if port in NEVER_TOUCH:
+            risks.append("deny would be blocked by NEVER_TOUCH safety guard in fw.sh")
+
+data = {
+    "op": op,
+    "port": port,
+    "proto": proto,
+    "backend": backend,
+    "writable": writable,
+    "reason": reason,
+    "planned_actions": planned,
+    "risks": risks,
+    "notes": notes,
+    "detected": {
+        "catSafety": cat_present,
+        "ufw": ufw_present,
+        "nft": nft_present,
+        "iptables": iptables_present,
+        "firewalld": firewalld_present,
+    },
+    "read_only": True,
+}
+if name:
+    data["name"] = name
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" "ok"
+}
+
 # ------------------------------------------------------------------ server node export
 # 契约：server node export [--name <片段名|listener 名>] --json
 #   {"ok":true,"code":"OK","message":"exported",
@@ -5652,6 +6026,15 @@ case "$CMD" in
                  validate) cmd_server_config_validate "$@" ;;
                  "")       _json_fail INVALID_ARGUMENT "缺少 config 子命令（可用: validate）" "null" 2 ;;
                  *)        _json_fail UNSUPPORTED "server config $csub 未实现（可用: validate）" "null" 3 ;;
+               esac ;;
+      firewall)  # server firewall status/plan（只读：不写规则）
+               fsub="${1:-}"; shift || true
+               case "$fsub" in
+                 status) cmd_server_firewall_status "$@" ;;
+                 plan)   cmd_server_firewall_plan "$@" ;;
+                 apply)  _json_fail UNSUPPORTED "server firewall apply 未实现（只读 plan/status 已提供；不写规则）" "null" 3 ;;
+                 "")     _json_fail INVALID_ARGUMENT "缺少 firewall 子命令（可用: status, plan）" "null" 2 ;;
+                 *)      _json_fail UNSUPPORTED "server firewall $fsub 未实现（可用: status, plan）" "null" 3 ;;
                esac ;;
       node)  # 外层已 shift 一次：此时 $1 才是 node 的子命令（草稿误用了 $2）。
              nsub="${1:-}"; shift || true
