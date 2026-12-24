@@ -174,13 +174,25 @@ _find_proxy() {
     # 用户显式设过 -> 不打扰, curl 自己会认
     [[ -n "${https_proxy:-}${http_proxy:-}${HTTPS_PROXY:-}${HTTP_PROXY:-}" ]] && return 0
 
+    # 上游直连可用时优先直连, 不复用客户端 mixed-port/镜像端口 (服务端场景)
+    if curl -fsSL --max-time 5 https://api.github.com/ -o /dev/null 2>/dev/null; then
+        return 1
+    fi
+
     local -a cand=()
     local p mp
-    # 2. 本项目自己的 mixed-port
-    for p in "$CLI_ROOT" "$SRV_ROOT"; do
-        mp="$(_own_mixed_port "$p" 2>/dev/null)" || continue
-        cand+=("http://127.0.0.1:$mp")
-    done
+    # 2. 本项目自己的 mixed-port (服务端安装不扫客户端目录)
+    if [[ "${MIHOMO_INSTALL_ROLE:-}" != "server" ]]; then
+        for p in "$CLI_ROOT" "$SRV_ROOT"; do
+            mp="$(_own_mixed_port "$p" 2>/dev/null)" || continue
+            cand+=("http://127.0.0.1:$mp")
+        done
+    else
+        for p in "$SRV_ROOT"; do
+            mp="$(_own_mixed_port "$p" 2>/dev/null)" || continue
+            cand+=("http://127.0.0.1:$mp")
+        done
+    fi
     # 3. 系统配置文件
     while IFS= read -r p; do [[ -n "$p" ]] && cand+=("$p"); done < <(_sys_file_proxies)
 
@@ -390,6 +402,7 @@ banner() {
 }
 
 install_server() {
+    export MIHOMO_INSTALL_ROLE=server
     banner "服务端安装"
     ensure_yaml
     fetch_repo "$SRV_ROOT" || die "面板文件下载失败"
@@ -408,6 +421,7 @@ install_server() {
 }
 
 install_client() {
+    export MIHOMO_INSTALL_ROLE=client
     banner "客户端安装"
     ensure_yaml
     fetch_repo "$CLI_ROOT" || die "面板文件下载失败"

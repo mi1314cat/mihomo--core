@@ -225,6 +225,11 @@ _route_proxy_from_file() {
 
 # 选一个代理打印到 stdout; 没有可用代理返回 1
 pick_proxy() {
+    # 服务端可直接访问上游时优先直连: 不复用客户端的 mixed-port/镜像端口。
+    if curl -fsSL --max-time 5 https://api.github.com/ >/dev/null 2>&1; then
+        say "直连 GitHub 可用，优先直连"
+        printf ''; return 0
+    fi
     # 面板里明确设过通道 -> 以它为准, 不再现场探测/追问。
     # 用户既然在面板里做过选择, 就不该在这里被再问一遍, 更不该被忽略。
     local _pfx

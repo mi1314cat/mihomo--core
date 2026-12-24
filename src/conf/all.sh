@@ -1948,9 +1948,24 @@ EOF
 
 g_mieru() {
     # 服务端 listener 与客户端必须用同一组 username/password/transport。
+    # 端口区间: 服务端 listener 的 port 是字符串区间 (mihomo BaseOption.Port),
+    # 客户端用 port-range (adapter/outbound/mieru.go) —— 两者不能混用 port。
     local user="mieru_$1" pass="${UUID//-/}"
 NODE_TAG="$(m_node_tag Mieru "$1" plain)"
-    cat > "$3" <<EOF
+    if [[ "$2" == *-* ]]; then
+        cat > "$3" <<EOF
+# 由 all.sh 一键生成
+listeners:
+  - name: $NODE_TAG
+    type: mieru
+    listen: "::"
+    port: "$2"
+    transport: TCP
+    users:
+      $user: "$pass"
+EOF
+    else
+        cat > "$3" <<EOF
 # 由 all.sh 一键生成
 listeners:
   - name: $NODE_TAG
@@ -1961,8 +1976,24 @@ listeners:
     users:
       $user: "$pass"
 EOF
+    fi
 NODE_TAG="$(m_node_tag Mieru "$1" plain)"
-    cat > "$4" <<EOF
+    if [[ "$2" == *-* ]]; then
+        cat > "$4" <<EOF
+proxies:
+  - name: $NODE_TAG
+    type: mieru
+    server: $PUBLIC_IP
+    port-range: $2
+    transport: TCP
+    username: "$user"
+    password: "$pass"
+    udp: true
+    multiplexing: MULTIPLEXING_LOW
+    handshake-mode: HANDSHAKE_STANDARD
+EOF
+    else
+        cat > "$4" <<EOF
 proxies:
   - name: $NODE_TAG
     type: mieru
@@ -1975,6 +2006,7 @@ proxies:
     multiplexing: MULTIPLEXING_LOW
     handshake-mode: HANDSHAKE_STANDARD
 EOF
+    fi
 }
 
 g_sudoku() {

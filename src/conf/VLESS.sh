@@ -378,11 +378,11 @@ render_share_link() {
         #   (server 填 CDN 域名); 直连档位用自己分配的端口。
     local tag="${NODE_TAG:-$(m_node_tag VLESS "$INDEX" tls)}"
     case "$VLESS_TRANSPORT" in
-        xhttp) SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=none&security=tls&sni=$CLIENT_SNI&fp=$fp&type=xhttp&mode=$XHTTP_MODE&path=$XHTTP_PATH$ech#$tag" ;;
-        grpc)  SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=none&security=tls&sni=$CLIENT_SNI&fp=$fp&type=grpc&serviceName=$GRPC_SERVICE$ech#$tag" ;;
-        h2)    SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=none&security=tls&sni=$CLIENT_SNI&fp=$fp&type=h2&host=$CLIENT_HOST&path=$H2_PATH$ech#$tag" ;;
-        tcp)   SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=none&security=tls&sni=$CLIENT_SNI&fp=$fp&type=tcp$ech#$tag" ;;
-        *)     SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=none&security=tls&sni=$CLIENT_SNI&fp=$fp&type=ws&path=$WS_PATH&host=$CLIENT_HOST$ech#$tag" ;;
+        xhttp) SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=${VLESS_ENC_ENC:-none}&security=tls&sni=$CLIENT_SNI&fp=$fp&type=xhttp&mode=$XHTTP_MODE&path=$XHTTP_PATH$ech#$tag" ;;
+        grpc)  SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=${VLESS_ENC_ENC:-none}&security=tls&sni=$CLIENT_SNI&fp=$fp&type=grpc&serviceName=$GRPC_SERVICE$ech#$tag" ;;
+        h2)    SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=${VLESS_ENC_ENC:-none}&security=tls&sni=$CLIENT_SNI&fp=$fp&type=h2&host=$CLIENT_HOST&path=$H2_PATH$ech#$tag" ;;
+        tcp)   SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=${VLESS_ENC_ENC:-none}&security=tls&sni=$CLIENT_SNI&fp=$fp&type=tcp$ech#$tag" ;;
+        *)     SHARE_LINK="vless://$UUID@$(_uri_h "$CLIENT_HOST"):$VLESS_PORT?encryption=${VLESS_ENC_ENC:-none}&security=tls&sni=$CLIENT_SNI&fp=$fp&type=ws&path=$WS_PATH&host=$CLIENT_HOST$ech#$tag" ;;
     esac
 }
 
@@ -413,6 +413,7 @@ listeners:
     type: vless
     listen: "$LISTEN_ADDR"
     port: $VLESS_PORT
+$([[ -n "$VLESS_ENC_DEC" ]] && printf '    decryption: "%s"\n' "$VLESS_ENC_DEC")
     users:
       - username: $NODE_TAG
         uuid: $UUID
@@ -440,6 +441,7 @@ proxies:
     server: $CLIENT_HOST
     port: $VLESS_PORT
     uuid: $UUID
+$([[ -n "$VLESS_ENC_ENC" ]] && printf '    encryption: "%s"\n' "$VLESS_ENC_ENC")
     servername: $CLIENT_SNI
     client-fingerprint: $CLIENT_FP
     udp: true
@@ -470,6 +472,25 @@ EOF
 #   # smux: <档位>
 #   # brutal: true / # brutal-up: / # brutal-down:
 # ================================
+
+# 生成 VLESS ENC 密钥对 (mihomo generate vless-mlkem768/x25519)
+vless_enc_material() {
+    local b out dec enc method
+    b="$MIHOMO_BIN"
+    for method in vless-mlkem768 vless-x25519; do
+        out="$("$b" generate "$method" 2>/dev/null)" || out=""
+        [[ -n "$out" ]] || continue
+        dec="$(printf '%s\n' "$out" | sed -n 's/^\[Server\][[:space:]]*decryption:[[:space:]]*//p' | awk 'NR==1' | sed 's/^"//; s/"$//')"
+        enc="$(printf '%s\n' "$out" | sed -n 's/^\[Client\][[:space:]]*encryption:[[:space:]]*//p' | awk 'NR==1' | sed 's/^"//; s/"$//')"
+        if [[ "$dec" == mlkem768x25519plus.* && "$enc" == mlkem768x25519plus.* ]]; then
+            VLESS_ENC_DEC="$dec"
+            VLESS_ENC_ENC="$enc"
+            return 0
+        fi
+    done
+    return 1
+}
+
 ask_features() {
     local yn
     VLESS_TRANSPORT="ws"  # ws | xhttp | grpc | tcp   (h2 不提供)
@@ -518,6 +539,17 @@ ask_features() {
         MTLS_ENABLED=false      # ECH 与 mTLS 冲突, 与原有分支保持一致
         print_info "ECH: 已按推荐配置启用 (mTLS 自动跳过)"
     fi
+
+    # VLESS ENC (后量子加密) —— 默认开启, 可选关闭
+    VLESS_ENC_ENABLED=false
+    VLESS_ENC_DEC=""
+    VLESS_ENC_ENC=""
+    printf "  启用 VLESS ENC (后量子 mlkem768x25519plus 加密)? [Y/n]: " >&2
+    read -r _enc_yn
+    case "$(clean_input "${_enc_yn:-y}")" in
+        n|N|no|NO) VLESS_ENC_ENABLED=false ;;
+        *) VLESS_ENC_ENABLED=true ;;
+    esac
 
     ask_client_fp
 
@@ -1119,6 +1151,20 @@ add_config() {
     #    预置形同虚设, 而且不报任何错。
     ask_features
     preset_reset   # ← 消费完才清, 下一个节点才不会继承上一个的选择
+
+    # VLESS ENC 密钥生成
+    if $VLESS_ENC_ENABLED; then
+        if vless_enc_material; then
+            print_ok "VLESS ENC 已生成 (mlkem768x25519plus)"
+            # sidecar 保存客户端 encryption, 供重建使用
+            printf '%s\n' "$VLESS_ENC_ENC" > "$CONF_DIR/.vless-enc-$index"
+        else
+            print_warn "无法生成 VLESS ENC 密钥, 已自动关闭 ENC"
+            VLESS_ENC_ENABLED=false
+            VLESS_ENC_DEC=""
+            VLESS_ENC_ENC=""
+        fi
+    fi
 
     # 6. TLS 证书来源 (VLESS 恒 TLS, 无 Reality 分支)
     ask_cert
